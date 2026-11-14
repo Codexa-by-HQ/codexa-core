@@ -11,7 +11,7 @@ import {
 	definePluginMiddleware,
 	type ICodexaHttp,
 	type ICodexaPlugin,
-} from '../src/lib/http/mod.ts';
+} from 'jsr:@codexa/http@2.1.2';
 import * as jetrouter from '../src/providers/jetrouter.ts';
 
 async function withRoutes(
@@ -288,10 +288,9 @@ Deno.test('http/jetrouter: mounted routers preserve prefixes, params and inspect
 	});
 });
 
-Deno.test('http/jetrouter: version buckets share a matcher entry and honor the plugin header', async () => {
+Deno.test('http/jetrouter: version buckets share a matcher entry and honor the route header', async () => {
 	const app = createApp('versions').install(definePlugin({
 		name: 'versions',
-		versionHeader: 'X-API-Version',
 		setup(scope) {
 			scope.route({
 				method: 'GET',
@@ -300,7 +299,7 @@ Deno.test('http/jetrouter: version buckets share a matcher entry and honor the p
 					ctx.json({ id: ctx.params.id, version: 'default' }),
 			});
 			for (const version of ['1', '2']) {
-				scope.version(version).route({
+				scope.version(version, 'X-API-Version').route({
 					method: 'GET',
 					path: '/users/:id',
 					handler: (ctx) => ctx.json({ id: ctx.params.id, version }),

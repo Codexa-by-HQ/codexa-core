@@ -19,7 +19,7 @@ import { createLogger } from './logger.ts';
 
 const log = createLogger('Crypto', { level: 'error' });
 
-// ── Blake2b ──────────────────────────────────────────────────────────────────
+// Blake2b
 
 const encoder = new TextEncoder();
 
@@ -35,7 +35,7 @@ export function blake2bDigest(data: string, length = 32): string {
 	return bytesToHex(hash);
 }
 
-// ── Random Utilities ─────────────────────────────────────────────────────────
+// Random Utilities
 
 /** Generate a cryptographically secure UUID v4. */
 export function generateId(): string {
@@ -67,7 +67,7 @@ export function generateOtp(length = 6): string {
 	return Array.from(bytes, (b) => digits[b % digits.length]).join('');
 }
 
-// ── Base32 Encode/Decode (RFC 4648) ─────────────────────────────────────────
+// Base32 Encode/Decode (RFC 4648)
 
 const BASE32_ALPHABET = 'ABCDEFGHIJKLMNOPQRSTUVWXYZ234567';
 
@@ -109,7 +109,7 @@ export function base32Decode(input: string): Uint8Array {
 	return new Uint8Array(result);
 }
 
-// ── Base64URL Encode/Decode ──────────────────────────────────────────────────
+// Base64URL Encode/Decode
 
 /** Encode a Uint8Array to a base64url string (no padding). */
 export function toBase64Url(bytes: Uint8Array): string {
@@ -134,7 +134,7 @@ export function fromBase64Url(str: string): Uint8Array {
 	return bytes;
 }
 
-// ── Timing-safe comparison ───────────────────────────────────────────────────
+// Timing-safe comparison
 
 /** Constant-time string comparison - prevents timing attacks. */
 export function timingSafeEqual(a: string, b: string): boolean {
@@ -146,7 +146,7 @@ export function timingSafeEqual(a: string, b: string): boolean {
 	return result === 0;
 }
 
-// ── Password hashing helpers (Web Crypto - bcrypt-free) ──────────────────────
+// Password hashing helpers (Web Crypto - bcrypt-free)
 
 /**
  * Hash a password using PBKDF2-SHA256 (Web Crypto API, no native addons).

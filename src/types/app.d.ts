@@ -1,9 +1,8 @@
 /**
  * Shared type definitions for @codexa/core.
  *
- * These types are imported by internal modules. They are NOT re-exported
- * as a separate subpath - consumers get them via the module that uses them
- * (e.g. `import type { Logger } from '@codexa/core/logger'`).
+ * Core modules import these types for their public signatures and internal
+ * implementations. Use the relevant module subpath for its public exports.
  */
 
 // Logger
@@ -82,70 +81,6 @@ export interface DeviceInfo {
 export type HashAlgorithm = 'SHA-1' | 'SHA-256' | 'SHA-384' | 'SHA-512';
 /** HMAC hash algorithms supported by Web Crypto helpers. */
 export type HmacAlgorithm = 'SHA-1' | 'SHA-256' | 'SHA-384' | 'SHA-512';
-
-// Event Bus
-/** Event bus handler callback. */
-export type EventHandler<T = unknown> = (data: T) => void | Promise<void>;
-
-/** Internal event handler registry entry. */
-export interface HandlerEntry {
-	channel: string;
-	event: string;
-	originalHandler: EventHandler;
-	wrappedHandler: EventListener;
-	isOnce: boolean;
-}
-
-/** Options accepted when registering handlers. */
-export type HandlerOptions = {
-	signal?: AbortSignal;
-};
-
-/** Event bus initialization configuration. */
-export interface EventBusConfig {
-	// deno-lint-ignore no-explicit-any
-	redisClient?: any;
-	subscribeChannels?: string[];
-}
-
-/** Public event bus contract. */
-export interface IEventBus {
-	initialize(opts?: EventBusConfig): Promise<void>;
-	on<T = unknown>(
-		channel: string,
-		event: string,
-		handler: EventHandler<T>,
-		options?: HandlerOptions,
-	): void;
-	once<T = unknown>(
-		channel: string,
-		event: string,
-		handler: EventHandler<T>,
-		options?: HandlerOptions,
-	): void;
-	off(
-		channel?: string,
-		event?: string,
-		specificHandler?: EventHandler,
-	): void;
-	emit<T = unknown>(
-		channel: string,
-		event: string,
-		data: T,
-		options?: { distributed?: boolean },
-	): void;
-	emitAsync<T = unknown>(
-		channel: string,
-		event: string,
-		data: T,
-	): Promise<void>;
-	subscribeRedis(channel: string): Promise<void>;
-	unsubscribeRedis(channel: string): Promise<void>;
-	listActiveEvents(): string[];
-	listenerCount(channel: string, event: string): number;
-	hasListeners(channel: string, event: string): boolean;
-	destroy(): Promise<void>;
-}
 
 // Store
 /** Store backend mode. */

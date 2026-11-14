@@ -25,11 +25,20 @@ jobs:
               with:
                   deno-version: '2.9.6'
 
+            - name: Verify release tag
+              if: github.ref_type == 'tag'
+              run: |
+                  expected=$(deno eval 'console.log("v" + JSON.parse(Deno.readTextFileSync("deno.json")).version)')
+                  if [ "$GITHUB_REF_NAME" != "$expected" ]; then
+                      echo "Expected release tag $expected, received $GITHUB_REF_NAME"
+                      exit 1
+                  fi
+
             - name: Check package types
               run: deno task check
 
             - name: Validate release package
               run: deno task dry-run
 
-            - name: Publish existing build to JSR
+            - name: Publish package to JSR
               run: deno task publish

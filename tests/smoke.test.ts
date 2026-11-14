@@ -1,7 +1,7 @@
 /**
  * Comprehensive tests for @codexa/core
  *
- * Run: deno test --allow-env --allow-read --allow-net --allow-sys tests/smoke.test.ts
+ * Run with deno task test.
  */
 
 import {
@@ -11,9 +11,7 @@ import {
 	assertThrows,
 } from 'https://deno.land/std@0.224.0/assert/mod.ts';
 
-// ═══════════════════════════════════════════════════════════════════════════════
 // ZOD
-// ═══════════════════════════════════════════════════════════════════════════════
 
 Deno.test('zod: exports zod namespace', async () => {
 	const { zod } = await import('../src/providers/zod.ts');
@@ -55,9 +53,7 @@ Deno.test('zod: nested object schemas', async () => {
 	assertEquals(result.success, true);
 });
 
-// ═══════════════════════════════════════════════════════════════════════════════
 // LOGGER
-// ═══════════════════════════════════════════════════════════════════════════════
 
 Deno.test('logger: createLogger returns Logger interface', async () => {
 	const { createLogger } = await import('../src/utils/logger.ts');
@@ -79,9 +75,7 @@ Deno.test('logger: child logger preserves hierarchy', async () => {
 	child.info('child log message');
 });
 
-// ═══════════════════════════════════════════════════════════════════════════════
 // CRYPTO
-// ═══════════════════════════════════════════════════════════════════════════════
 
 Deno.test('crypto: generateId produces unique IDs', async () => {
 	const { generateId } = await import('../src/utils/crypto.ts');
@@ -113,9 +107,7 @@ Deno.test('crypto: different passwords produce different hashes', async () => {
 	assertEquals(h1 !== h3, true); // salt makes them different
 });
 
-// ═══════════════════════════════════════════════════════════════════════════════
 // HASH
-// ═══════════════════════════════════════════════════════════════════════════════
 
 Deno.test('hash: sha256 produces consistent hex output', async () => {
 	const { sha256 } = await import('../src/utils/hash.ts');
@@ -151,9 +143,7 @@ Deno.test('hash: all sha variants exist', async () => {
 	assertExists(sha512);
 });
 
-// ═══════════════════════════════════════════════════════════════════════════════
 // DEVICE
-// ═══════════════════════════════════════════════════════════════════════════════
 
 Deno.test('device: parseDevice with Chrome UA', async () => {
 	const { parseDevice } = await import('../src/utils/device.ts');
@@ -179,9 +169,7 @@ Deno.test('device: formatDeviceShort returns string', async () => {
 	assertEquals(typeof short, 'string');
 });
 
-// ═══════════════════════════════════════════════════════════════════════════════
 // TTL
-// ═══════════════════════════════════════════════════════════════════════════════
 
 Deno.test('ttl: parseTtlToSeconds handles all units', async () => {
 	const { parseTtlToSeconds } = await import('../src/utils/ttl.ts');
@@ -210,9 +198,7 @@ Deno.test('ttl: ttlToDate returns a future Date', async () => {
 	assertEquals(diff >= 3599000 && diff <= 3601000, true);
 });
 
-// ═══════════════════════════════════════════════════════════════════════════════
 // RESPONSE
-// ═══════════════════════════════════════════════════════════════════════════════
 
 Deno.test('response: all helper functions exist', async () => {
 	const mod = await import('../src/utils/response.ts');
@@ -241,18 +227,14 @@ Deno.test('response: send helpers return native Response', async () => {
 	assertEquals(typeof payload.meta.timestamp, 'string');
 });
 
-// ═══════════════════════════════════════════════════════════════════════════════
 // QUERY PARAMS
-// ═══════════════════════════════════════════════════════════════════════════════
 
 Deno.test('query: parseQueryParams exists', async () => {
 	const { parseQueryParams } = await import('../src/utils/parseQueryParams.ts');
 	assertExists(parseQueryParams);
 });
 
-// ═══════════════════════════════════════════════════════════════════════════════
 // ENV CONFIG
-// ═══════════════════════════════════════════════════════════════════════════════
 
 Deno.test('config/env: loadEnv without schema (raw mode)', async () => {
 	const { Environment } = await import('../src/config/env.ts');
@@ -362,9 +344,7 @@ Deno.test('config/env: multiple env files merge left-to-right', async () => {
 	assertEquals(e.loaded, true);
 });
 
-// ═══════════════════════════════════════════════════════════════════════════════
-// MONGO CONFIG (factory only — no actual connection)
-// ═══════════════════════════════════════════════════════════════════════════════
+// MONGO CONFIG (factory tests)
 
 Deno.test('config/mongo: factory returns connection interface', async () => {
 	const { createMongoDatabase } = await import('../src/config/database.ts');
@@ -399,9 +379,7 @@ Deno.test('config/mongo: replicaSet option accepted', async () => {
 	assertExists(conn);
 });
 
-// ═══════════════════════════════════════════════════════════════════════════════
-// REDIS CONFIG (factory only — no actual connection)
-// ═══════════════════════════════════════════════════════════════════════════════
+// REDIS CONFIG (factory tests)
 
 Deno.test('config/redis: factory returns connection interface', async () => {
 	const { createRedisConnection } = await import('../src/config/redis.ts');
@@ -439,9 +417,7 @@ Deno.test('config/redis: pub/sub config accepted', async () => {
 	assertExists(conn);
 });
 
-// ═══════════════════════════════════════════════════════════════════════════════
 // STORAGE CONFIG
-// ═══════════════════════════════════════════════════════════════════════════════
 
 Deno.test('config/storage: buildStorageConfig defaults to local', async () => {
 	const { buildStorageConfig } = await import('../src/config/storage.ts');
@@ -486,11 +462,10 @@ Deno.test('config/storage: buildStorageConfig cloudinary', async () => {
 	assertEquals(cfg.cloudinary?.cloudName, 'mycloud');
 });
 
-// ═══════════════════════════════════════════════════════════════════════════════
 // HTTP
 
 Deno.test('http: createApp installs plugin routes and dispatches requests', async () => {
-	const { createApp, definePlugin } = await import('../src/lib/http/mod.ts');
+	const { createApp, definePlugin } = await import('jsr:@codexa/http@2.1.2');
 
 	const healthPlugin = definePlugin({
 		name: 'health',
@@ -520,7 +495,7 @@ Deno.test('http: createApp installs plugin routes and dispatches requests', asyn
 
 Deno.test('http: plugin router mount and route params work', async () => {
 	const { createApp, createRouter, definePlugin } = await import(
-		'../src/lib/http/mod.ts'
+		'jsr:@codexa/http@2.1.2'
 	);
 
 	const usersRouter = createRouter('users-router').route({
@@ -546,7 +521,7 @@ Deno.test('http: plugin router mount and route params work', async () => {
 
 Deno.test('http: plugin middleware provides plugin-scoped request state', async () => {
 	const { createApp, definePlugin, definePluginMiddleware } = await import(
-		'../src/lib/http/mod.ts'
+		'jsr:@codexa/http@2.1.2'
 	);
 
 	const requestSource = definePluginMiddleware<{ requestSource: string }>({
@@ -588,14 +563,13 @@ Deno.test('http: plugin middleware provides plugin-scoped request state', async 
 	await app.shutdown();
 });
 
-Deno.test('http: plugin version header is plugin-owned', async () => {
-	const { createApp, definePlugin } = await import('../src/lib/http/mod.ts');
+Deno.test('http: version header is declared on the versioned route', async () => {
+	const { createApp, definePlugin } = await import('jsr:@codexa/http@2.1.2');
 
 	const versionedPlugin = definePlugin({
 		name: 'catalog',
-		versionHeader: 'X-Catalog-Version',
 		setup(scope) {
-			scope.version('2.0.0').route({
+			scope.version('2.0.0', 'X-Catalog-Version').route({
 				method: 'GET',
 				path: '/catalog/items',
 				handler: (ctx) => ctx.json({ version: '2.0.0' }),
@@ -622,7 +596,7 @@ Deno.test('http: plugin version header is plugin-owned', async () => {
 });
 
 Deno.test('http: exposed services are available to declared dependencies and root app', async () => {
-	const { createApp, definePlugin } = await import('../src/lib/http/mod.ts');
+	const { createApp, definePlugin } = await import('jsr:@codexa/http@2.1.2');
 
 	const authPlugin = definePlugin({
 		name: 'auth',
@@ -663,7 +637,7 @@ Deno.test('http: exposed services are available to declared dependencies and roo
 });
 
 Deno.test('http: inspect and tag controls update committed routes', async () => {
-	const { createApp, definePlugin } = await import('../src/lib/http/mod.ts');
+	const { createApp, definePlugin } = await import('jsr:@codexa/http@2.1.2');
 
 	const featurePlugin = definePlugin({
 		name: 'feature',
@@ -701,18 +675,17 @@ Deno.test('http: inspect and tag controls update committed routes', async () => 
 });
 
 Deno.test('openapi: generates docs from plugin inspect metadata', async () => {
-	const { createApp, definePlugin } = await import('../src/lib/http/mod.ts');
+	const { createApp, definePlugin } = await import('jsr:@codexa/http@2.1.2');
 	const { zod } = await import('../src/providers/zod.ts');
 	const {
 		generateOpenApiDocument,
 		serveOpenApiJson,
-	} = await import('../src/lib/openapi/mod.ts');
+	} = await import('jsr:@codexa/openapi@1.1.0');
 
 	const catalogPlugin = definePlugin({
 		name: 'catalog',
-		versionHeader: 'X-Catalog-Version',
 		setup(scope) {
-			scope.version('2.0.0').route({
+			scope.version('2.0.0', 'X-Catalog-Version').route({
 				method: 'GET',
 				path: '/catalog/items/:id',
 				handler: (ctx) =>
@@ -776,17 +749,16 @@ Deno.test('openapi: generates docs from plugin inspect metadata', async () => {
 	await app.shutdown();
 });
 // EVENT BUS
-// ═══════════════════════════════════════════════════════════════════════════════
 
 Deno.test('bus: initialize in local mode', async () => {
-	const { eventBus } = await import('../src/lib/bus/mod.ts');
+	const { eventBus } = await import('jsr:@codexa/bus@1.1.0');
 	await eventBus.initialize({});
 	assertExists(eventBus.on);
 	await eventBus.destroy();
 });
 
 Deno.test('bus: on/emit local events', async () => {
-	const { eventBus } = await import('../src/lib/bus/mod.ts');
+	const { eventBus } = await import('jsr:@codexa/bus@1.1.0');
 	await eventBus.initialize({});
 
 	let received: unknown = null;
@@ -799,7 +771,7 @@ Deno.test('bus: on/emit local events', async () => {
 });
 
 Deno.test('bus: once fires only once', async () => {
-	const { eventBus } = await import('../src/lib/bus/mod.ts');
+	const { eventBus } = await import('jsr:@codexa/bus@1.1.0');
 	await eventBus.initialize({});
 
 	let count = 0;
@@ -814,7 +786,7 @@ Deno.test('bus: once fires only once', async () => {
 });
 
 Deno.test('bus: off removes specific handler', async () => {
-	const { eventBus } = await import('../src/lib/bus/mod.ts');
+	const { eventBus } = await import('jsr:@codexa/bus@1.1.0');
 	await eventBus.initialize({});
 
 	let count = 0;
@@ -832,7 +804,7 @@ Deno.test('bus: off removes specific handler', async () => {
 });
 
 Deno.test('bus: listActiveEvents', async () => {
-	const { eventBus } = await import('../src/lib/bus/mod.ts');
+	const { eventBus } = await import('jsr:@codexa/bus@1.1.0');
 	await eventBus.initialize({});
 
 	eventBus.on('users', 'created', () => {});
@@ -847,7 +819,7 @@ Deno.test('bus: listActiveEvents', async () => {
 });
 
 Deno.test('bus: once fires only once with emitAsync', async () => {
-	const { createEventBus } = await import('../src/lib/bus/mod.ts');
+	const { createEventBus } = await import('jsr:@codexa/bus@1.1.0');
 	const bus = createEventBus();
 	await bus.initialize();
 	let count = 0;
@@ -864,7 +836,7 @@ Deno.test('bus: once fires only once with emitAsync', async () => {
 });
 
 Deno.test('bus: factory instances are isolated', async () => {
-	const { createEventBus } = await import('../src/lib/bus/mod.ts');
+	const { createEventBus } = await import('jsr:@codexa/bus@1.1.0');
 	const authBus = createEventBus();
 	const billingBus = createEventBus();
 	await Promise.all([authBus.initialize(), billingBus.initialize()]);
@@ -890,7 +862,7 @@ Deno.test('bus: factory instances are isolated', async () => {
 });
 
 Deno.test('bus: registry owns named instances', async () => {
-	const { createEventBusRegistry } = await import('../src/lib/bus/mod.ts');
+	const { createEventBusRegistry } = await import('jsr:@codexa/bus@1.1.0');
 	const buses = createEventBusRegistry();
 	const authBus = await buses.register('auth',);
 	await buses.register('billing');
@@ -906,9 +878,7 @@ Deno.test('bus: registry owns named instances', async () => {
 	assertEquals(buses.names(), []);
 });
 
-// ═══════════════════════════════════════════════════════════════════════════════
 // STORE
-// ═══════════════════════════════════════════════════════════════════════════════
 
 Deno.test('store: memory backend CRUD', async () => {
 	const { initializeStore, store, closeStore } = await import('../src/lib/store/mod.ts');
@@ -1118,9 +1088,7 @@ Deno.test('store: shared Redis client is prefix-isolated and not closed by defau
 	assertEquals(quitCount, 1);
 });
 
-// ═══════════════════════════════════════════════════════════════════════════════
 // CACHE
-// ═══════════════════════════════════════════════════════════════════════════════
 
 Deno.test('cache: namespace isolation', async () => {
 	const { initializeStore, closeStore } = await import('../src/lib/store/mod.ts');
@@ -1242,9 +1210,7 @@ Deno.test('cache: tags are isolated by namespace', async () => {
 	await sharedStore.close();
 });
 
-// ═══════════════════════════════════════════════════════════════════════════════
 // STORAGE (factory only)
-// ═══════════════════════════════════════════════════════════════════════════════
 
 Deno.test('storage: createStorageManager export', async () => {
 	const { createStorageManager } = await import('../src/lib/storage/mod.ts');
@@ -1280,15 +1246,13 @@ Deno.test('storage: registry keeps named configurations independent', async () =
 	assertEquals(storages.names(), []);
 });
 
-// ═══════════════════════════════════════════════════════════════════════════════
 // ROOT MODULE
-// ═══════════════════════════════════════════════════════════════════════════════
 
 Deno.test('e2e: HTTP plugin uses isolated stores, caches, buses, and storages', async () => {
-	const { createApp, definePlugin } = await import('../src/lib/http/mod.ts');
+	const { createApp, definePlugin } = await import('jsr:@codexa/http@2.1.2');
 	const { createStoreRegistry } = await import('../src/lib/store/mod.ts');
 	const { createCache } = await import('../src/lib/cache/mod.ts');
-	const { createEventBusRegistry } = await import('../src/lib/bus/mod.ts');
+	const { createEventBusRegistry } = await import('jsr:@codexa/bus@1.1.0');
 	const { createStorageRegistry } = await import('../src/lib/storage/mod.ts');
 
 	const stores = createStoreRegistry();
@@ -1441,7 +1405,9 @@ Deno.test('root: mod.ts keeps root import lightweight', async () => {
 		await Deno.readTextFile(new URL('../deno.json', import.meta.url)),
 	);
 	assertEquals(mod.CODEXA_CORE_VERSION, config.version);
-	assertEquals(mod.CODEXA_CORE_MODULES.includes('http'), true);
-	assertEquals(mod.CODEXA_CORE_MODULES.includes('openapi'), true);
-	assertEquals(mod.CODEXA_CORE_MODULES.includes('store'), true);
+	const publicModules = Object.keys(config.exports)
+		.filter((path) => /^\.\/[^/]+$/.test(path))
+		.map((path) => path.slice(2))
+		.sort();
+	assertEquals([...mod.CODEXA_CORE_MODULES].sort(), publicModules);
 });

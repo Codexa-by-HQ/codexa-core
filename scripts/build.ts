@@ -20,29 +20,6 @@ const compilerOptions: ts.CompilerOptions = {
 const printer = ts.createPrinter({ removeComments: false });
 let compiledFiles = 0;
 
-const releaseInstructions = [
-	'## Publishing This Release',
-	'',
-	'This repository contains generated JavaScript and type declarations for `@codexa/core`. Original TypeScript implementation files, build scripts, tests, and source maps are kept in the private development repository.',
-	'',
-	'Validate the existing release files:',
-	'',
-	'```bash',
-	'deno task check',
-	'deno task dry-run',
-	'```',
-	'',
-	'Publish the existing build:',
-	'',
-	'```bash',
-	'deno task publish',
-	'```',
-	'',
-	'This repository does not build the framework. A new release is prepared in the private project with `deno task release:prepare`, then the generated files are committed here. GitHub Actions publishes tags matching `v*` or a manually triggered release, using the repository linked to the package in JSR.',
-	'',
-	'',
-].join('\n');
-
 const toJsPath = (path: string): string => path.replace(/\.ts$/, '.js');
 const toDeclarationPath = (path: string): string =>
 	path.replace(/\.ts$/, '.d.ts');
@@ -63,7 +40,7 @@ async function prepareOutputDirectory(): Promise<void> {
 	await Deno.mkdir(outDir, { recursive: true });
 }
 
-/** Rewrite module specifiers, leaving SDK templates and other strings intact. */
+/** Rewrite module specifiers, preserving other string literals. */
 function rewriteImports(
 	declaration: boolean,
 ): ts.TransformerFactory<ts.SourceFile> {
@@ -191,20 +168,9 @@ async function compileDirectory(directory: string): Promise<void> {
 }
 
 async function copyStaticFiles(): Promise<void> {
-	for (const name of ['LICENSE', 'env.example.txt']) {
+	for (const name of ['LICENSE', 'README.md', 'env.example.txt']) {
 		await Deno.copyFile(join(root, name), join(outDir, name));
 	}
-}
-
-async function writeReleaseReadme(): Promise<void> {
-	const readme = await Deno.readTextFile(join(root, 'README.md'));
-	await Deno.writeTextFile(
-		join(outDir, 'README.md'),
-		readme.replace(
-			/## Building And Publishing[\s\S]*?(?=## License)/,
-			releaseInstructions,
-		),
-	);
 }
 
 async function writeReleaseConfig(): Promise<void> {
@@ -256,14 +222,13 @@ try {
 	await compileFile(join(root, 'mod.ts'));
 	await compileDirectory(join(root, 'src'));
 	await copyStaticFiles();
-	await writeReleaseReadme();
 	await writeReleaseConfig();
 	console.log(
 		'Built ' + compiledFiles +
 			' modules into dist (JavaScript + declarations, no source maps).',
 	);
 } catch (error) {
-	// Never leave a partial package that could accidentally be released.
+	// Remove partial output when compilation fails.
 	await Deno.remove(outDir, { recursive: true });
 	throw error;
 }
