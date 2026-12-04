@@ -60,6 +60,7 @@ The examples below use bare imports. Add their exact subpaths to your import map
 | `@codexa/core/store`     | Use memory, Redis, or Deno KV for key-value storage.                      |
 | `@codexa/core/cache`     | Add cache namespaces, TTLs, and tag-based invalidation to a store.        |
 | `@codexa/core/storage`   | Manage files through local, S3, Cloudinary, or ImageKit adapters.         |
+| `@codexa/core/model`     | Describe a MongoDB collection once and derive its API, filters, and policy data. |
 | `@codexa/core/providers` | Access the third-party provider namespaces.                               |
 | `@codexa/core/logger`    | Create structured loggers and child loggers.                              |
 | `@codexa/core/zod`       | Access the existing Zod compatibility alias.                              |
@@ -389,6 +390,79 @@ app.onShutdown(async () => {
 	await redis.disconnect()
 })
 ```
+
+## Models
+
+`@codexa/core/model` describes one MongoDB collection once. Its API schemas, list filters, indexes, update writes, and the record kind oauth's policy engine needs are all derived from the same fields, so they cannot disagree.
+
+```ts
+import { defineModel, field, objectId, timestamps } from '@codexa/core/model'
+import { zod as z } from '@codexa/core/providers/zod'
+
+export const Shop = defineModel('shops', {
+	account: field(objectId(), { belongsTo: 'account' }),
+	sharedWith: field(z.array(objectId()).default([]), { belongsTo: 'user' }),
+	title: field(z.string().min(1).max(200), { input: 'both', filter: true, sort: true, label: 'Title' }),
+	address: field(z.object({
+		city: z.string(),
+		country: z.enum(['PK', 'US']).default('PK'),
+		zip: z.string().optional(),
+	}), { input: 'both' }),
+	token: field(z.string(), { private: true }),
+	...timestamps({ createdAt: { filter: true, sort: true } }),
+}, {
+	filters: {
+		city: { field: 'address.city' },
+		country: { field: 'address.country' },
+		place: { fields: ['title', 'address.city'] },
+	},
+})
+```
+
+| Field note | Meaning |
+| --- | --- |
+| `input` | Which requests may set it: `create`, `update`, `both`, or `none` (default) |
+| `private` | Never leaves the server: not returned, documented, filtered, or tested by policies |
+| `filter`, `sort` | Lists may filter or sort by it. The filter type comes from the schema |
+| `belongsTo` | The field names the record's `account` (tenant) or `user` (owner) |
+| `policy` | Policy conditions may test it as `resource.<field>` |
+| `label`, `help`, `ui` | How generated pages show it |
+| `ref`, `index`, `inputSchema` | Another resource's id, an index, a different request schema |
+
+What a model gives:
+
+- `Shop.schema`, `Shop.view` (no private fields, plus `_id`), `Shop.create`, and `Shop.update`.
+- `Shop.parseList(query)` and `Shop.toMongo(list)`: the list query `limit`, `offset`, `filters`, and `sort`, checked against the declared filters. Searching is a `text` filter with `contains`, there is no separate search parameter.
+- `Shop.recordKind(permissions)` for oauth's catalog, `Shop.indexes`, `Shop.projection`, `Shop.parseId()`, and `Shop.collection(db)`.
+
+### Filters inside objects and lists
+
+A filter in the model options reads a dot path. Its type and choices come from the schema at that path. A path inside a list of objects, such as `lines.sku`, matches when any element matches. `fields` searches several paths with one text value.
+
+```json
+[{ "columnId": "country", "type": "option", "operator": "is", "values": ["US"] }]
+```
+
+becomes `{ "$and": [{ "address.country": "US" }] }`. A path that the schema does not declare, a private field, or a segment that starts with `$` is refused when the model is defined.
+
+### Updates of nested objects
+
+In `Shop.update`, every key of an object field is optional and no default applies, so a request sends only what changes. Write it with `toUpdate()`, which merges into the stored object instead of replacing it:
+
+```ts
+const changes = Shop.update.parse({ address: { city: 'Lahore' } })
+const current = Shop.needsRecord(changes) ? await shops.findOne(filter) : undefined
+await shops.updateOne(filter, Shop.toUpdate(changes, current))
+// { $set: { 'address.city': 'Lahore' } }, country and zip keep their values
+```
+
+- The merged object is checked by the field's schema first, so a record never stores half an object.
+- An object the record does not have yet must be sent whole, and is stored with its defaults.
+- Lists, records, and objects that accept unknown keys are replaced whole, never written key by key.
+
+### Lists in policy conditions
+
+A list of ids, text, numbers, dates, or booleans can be a `belongsTo` or `policy` field. It has the type of its elements, and a condition on it means "contains", as in MongoDB: `resource.sharedWith $eq session.user` holds when the list holds that user. A list of objects or of lists cannot be tested.
 
 ## Utilities
 

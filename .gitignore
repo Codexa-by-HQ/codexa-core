@@ -2,6 +2,9 @@ node_modules*/*
 tests/*
 !tests/smoke.test.ts
 !tests/jetrouter.test.ts
+!tests/model.test.ts
+!tests/model.nested.test.ts
+!tests/model.mongo.test.ts
 docs/*
 .env
 .env.*
