@@ -17,16 +17,21 @@
  */
 
 import { store as defaultStore } from '../store/mod.ts';
-import type { IStore } from '../store/mod.ts';
+import type { IStore, StoreInstance } from '../store/mod.ts';
 import { createLogger } from '../../utils/logger.ts';
 
 const log = createLogger('Codexa:Cache');
 
-/** Minimal store contract required by a cache instance. */
-export type CacheStore = Pick<
-	IStore,
-	'get' | 'set' | 'del' | 'exists' | 'keys'
->;
+/**
+ * Minimal store contract required by a cache instance.
+ *
+ * The optional `addToSet` and `take` (every `@codexa/core/store` store has
+ * them) keep tag lists atomic across processes. Without them, tag updates
+ * run one at a time within this process only.
+ */
+export type CacheStore =
+	& Pick<IStore, 'get' | 'set' | 'del' | 'exists' | 'keys'>
+	& Partial<Pick<StoreInstance, 'addToSet' | 'take' | 'ttl'>>;
 
 /** Options accepted by {@link createCache}. */
 export interface CacheOptions {
@@ -39,9 +44,12 @@ export interface CacheOptions {
 }
 
 export interface CacheSetOptions {
-	/** TTL in seconds (default: namespace defaultTtl or 300). */
+	/** TTL in seconds (default: namespace defaultTtl or 300, 0 = never). */
 	ttl?: number;
-	/** Tags for group invalidation. */
+	/**
+	 * Tags for group invalidation. A tag outlives its entries by at least
+	 * 60s, and never expires while it tracks an entry without expiry.
+	 */
 	tags?: string[];
 }
 
@@ -49,7 +57,10 @@ export interface CacheSetOptions {
 export interface CacheNamespace {
 	/** Get a cached value. Returns `null` if not found or expired. */
 	get<T = unknown>(key: string): Promise<T | null>;
-	/** Set a value with optional TTL and tags. */
+	/**
+	 * Set a value with optional TTL and tags. If a tag update fails, the
+	 * entry is removed and the error rethrown.
+	 */
 	set(key: string, value: unknown, options?: CacheSetOptions): Promise<void>;
 	/** Delete a specific key. */
 	del(key: string): Promise<void>;
@@ -69,13 +80,51 @@ export interface CacheNamespace {
 	): Promise<T>;
 	/**
 	 * Invalidate all cache entries associated with a tag.
-	 * Deletes both the tagged keys and the tag registry entry.
+	 * Deletes both the tagged keys and the tag registry entry, and returns
+	 * the count, registry entry included. A registry entry that is not a
+	 * list of keys is removed and returns 0.
+	 *
+	 * @example
+	 * await usersCache.invalidateTag('user:u1') // 3 (two keys and the tag)
 	 */
 	invalidateTag(tag: string): Promise<number>;
 	/** Invalidate multiple tags at once. */
 	invalidateTags(tags: string[]): Promise<number>;
 	/** Delete all keys in this namespace. */
 	flush(): Promise<number>;
+}
+
+/** Seconds a tag list outlives the entries it tracks. */
+const TAG_TTL_MARGIN = 60;
+
+/** Tag updates in progress per store and key, for stores without addToSet. */
+const tagQueues = new WeakMap<object, Map<string, Promise<unknown>>>();
+
+/** Runs `work` after every earlier tag update of the same store and key. */
+async function oneAtATime<T>(
+	owner: object,
+	key: string,
+	work: () => Promise<T>,
+): Promise<T> {
+	let queues = tagQueues.get(owner);
+	if (!queues) {
+		queues = new Map();
+		tagQueues.set(owner, queues);
+	}
+	const previous = queues.get(key) ?? Promise.resolve();
+	const run = previous.then(work, work);
+	const settled = run.catch(() => undefined);
+	queues.set(key, settled);
+	try {
+		return await run;
+	} finally {
+		if (queues.get(key) === settled) queues.delete(key);
+	}
+}
+
+function isKeyList(value: unknown): value is string[] {
+	return Array.isArray(value) &&
+		value.every((item) => typeof item === 'string');
 }
 
 /**
@@ -98,6 +147,44 @@ export function createCache(
 		return `${prefix}_tag:${tag}`;
 	}
 
+	/**
+	 * Add a key to a tag list. Its ttl only grows, to at least the entry's
+	 * ttl plus the margin, and is dropped once it tracks an entry without one.
+	 */
+	async function track(tk: string, fullKey: string, ttl: number) {
+		const tagTtl = ttl > 0 ? ttl + TAG_TTL_MARGIN : 0;
+		if (backingStore.addToSet) {
+			await backingStore.addToSet(tk, fullKey, { ttl: tagTtl });
+			return;
+		}
+		await oneAtATime(backingStore, tk, async () => {
+			const stored = await backingStore.get<unknown>(tk);
+			const keys = isKeyList(stored) ? [...stored] : [];
+			if (!keys.includes(fullKey)) keys.push(fullKey);
+			let nextTtl = tagTtl;
+			if (nextTtl > 0 && isKeyList(stored) && backingStore.ttl) {
+				const remaining = await backingStore.ttl(tk);
+				if (remaining === -1) nextTtl = 0;
+				else if (remaining > nextTtl) nextTtl = remaining;
+			}
+			await backingStore.set(
+				tk,
+				keys,
+				nextTtl > 0 ? { ttl: nextTtl } : undefined,
+			);
+		});
+	}
+
+	/** Reads and removes a tag list, as one step when the store can. */
+	async function takeTag(tk: string): Promise<unknown> {
+		if (backingStore.take) return await backingStore.take<unknown>(tk);
+		return await oneAtATime(backingStore, tk, async () => {
+			const stored = await backingStore.get<unknown>(tk);
+			if (stored !== null) await backingStore.del(tk);
+			return stored;
+		});
+	}
+
 	const ns: CacheNamespace = {
 		async get<T = unknown>(key: string): Promise<T | null> {
 			return await backingStore.get<T>(prefixKey(key));
@@ -112,13 +199,21 @@ export function createCache(
 			const fullKey = prefixKey(key);
 			await backingStore.set(fullKey, value, { ttl });
 			if (options?.tags?.length) {
-				for (const tag of options.tags) {
-					const tk = tagKey(tag);
-					const existing = await backingStore.get<string[]>(tk) ?? [];
-					if (!existing.includes(fullKey)) {
-						existing.push(fullKey);
-						await backingStore.set(tk, existing, { ttl: ttl + 60 });
+				try {
+					for (const tag of options.tags) {
+						await track(tagKey(tag), fullKey, ttl);
 					}
+				} catch (error) {
+					// An entry its tag misses could never be invalidated by it
+					try {
+						await backingStore.del(fullKey);
+					} catch (cleanupError) {
+						log.warn(
+							`Could not remove "${key}" after its tags failed`,
+							cleanupError,
+						);
+					}
+					throw error;
 				}
 			}
 		},
@@ -145,14 +240,22 @@ export function createCache(
 		},
 
 		async invalidateTag(tag: string): Promise<number> {
-			const tk = tagKey(tag);
-			const keys = await backingStore.get<string[]>(tk);
-			if (!keys || keys.length === 0) {
-				await backingStore.del(tk);
+			// Taken in one step, so a key added meanwhile is never lost
+			const stored = await takeTag(tagKey(tag));
+			if (!isKeyList(stored)) {
+				if (stored !== null) {
+					log.warn(
+						`Tag "${tag}" did not hold a list of keys; it was removed.`,
+					);
+				}
 				return 0;
 			}
-			const deleted = await backingStore.del(...keys, tk);
-			log.debug(`Tag "${tag}" invalidated: ${keys.length} keys removed`);
+			if (stored.length === 0) return 0;
+			// +1 for the tag list itself
+			const deleted = await backingStore.del(...stored) + 1;
+			log.debug(
+				`Tag "${tag}" invalidated: ${stored.length} keys removed`,
+			);
 			return deleted;
 		},
 

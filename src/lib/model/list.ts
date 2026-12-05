@@ -242,10 +242,29 @@ function pattern(value: unknown) {
 	};
 }
 
-/** The start of a calendar day in UTC, from a date or an ISO string. */
+/** An ISO year, month, date, or date and time, e.g. `2024-01-31T10:00Z`. */
+const ISO_DATE =
+	/^(\d{4})(?:-(\d{2})(?:-(\d{2})(?:T\d{2}:\d{2}(?::\d{2}(?:\.\d{1,9})?)?(?:Z|[+-]\d{2}:?\d{2})?)?)?)?$/;
+
+/**
+ * The start of a calendar day in UTC, from an ISO string. A year or month
+ * means its first day. Anything else, such as a bare number, is refused.
+ *
+ * @example
+ * dayStart('2024-01-31T10:00Z') // 2024-01-31T00:00:00.000Z
+ */
 function dayStart(value: unknown): Date {
-	const parsed = new Date(String(value));
-	if (Number.isNaN(parsed.getTime())) {
+	const text = typeof value === 'string' ? value.trim() : '';
+	const match = ISO_DATE.exec(text);
+	const parsed = match ? new Date(text) : new Date(Number.NaN);
+	if (
+		!match || Number.isNaN(parsed.getTime()) ||
+		!isCalendarDate(
+			Number(match[1]),
+			Number(match[2] ?? 1),
+			Number(match[3] ?? 1),
+		)
+	) {
 		throw new ModelInputError('A date filter needs a valid date.');
 	}
 	return new Date(
@@ -257,8 +276,28 @@ function dayStart(value: unknown): Date {
 	);
 }
 
+/** True when the day exists in that month, so `2024-02-30` is refused. */
+function isCalendarDate(year: number, month: number, day: number): boolean {
+	const date = new Date(Date.UTC(year, month - 1, day));
+	return date.getUTCMonth() === month - 1 && date.getUTCDate() === day;
+}
+
+/** A plain decimal number, such as `12`, `-3`, or `0.5`. */
+const DECIMAL = /^[+-]?(?:\d+(?:\.\d*)?|\.\d+)$/;
+
+/**
+ * A number filter value: a number, or plain decimal text. Anything else,
+ * such as `''`, `true`, or `'0x10'`, is refused.
+ *
+ * @example
+ * numberOf({}, ' -2.5 ') // -2.5
+ */
 function numberOf(column: { min?: number; max?: number }, value: unknown) {
-	const number = typeof value === 'number' ? value : Number(value);
+	const number = typeof value === 'number'
+		? value
+		: typeof value === 'string' && DECIMAL.test(value.trim())
+		? Number(value.trim())
+		: Number.NaN;
 	if (
 		!Number.isFinite(number) ||
 		(column.min !== undefined && number < column.min) ||
@@ -473,12 +512,16 @@ export type ListQuerySchema = z.ZodObject<{
 	sort: z.ZodOptional<z.ZodType<SortKey[], string | unknown[]>>;
 }>;
 
-/** The Zod schema of a list request: limit, offset, filters, and sort. */
+/**
+ * The Zod schema of a list request: limit, offset, filters, and sort.
+ * `limit` defaults to `pageSize` and is documented as at most `maxPageSize`.
+ * `parseList()` reduces a larger `limit` before this check, so it is served.
+ */
 export function listQuerySchema(rules: ListRules): ListQuerySchema {
 	return z.object({
 		/** Rows per page. */
 		limit: z.coerce.number().int().min(1).max(rules.maxPageSize).default(
-			rules.pageSize,
+			Math.min(rules.pageSize, rules.maxPageSize),
 		),
 		/** Rows skipped before the page starts. */
 		offset: z.coerce.number().int().min(0).max(MAX_OFFSET).default(0),
@@ -490,16 +533,43 @@ export function listQuerySchema(rules: ListRules): ListQuerySchema {
 }
 
 /**
+ * A copy of the request with a whole-number `limit` above `maxPageSize`
+ * reduced to it. Anything else is left for the schema to check.
+ *
+ * @example
+ * clampLimit({ limit: '1000' }, 100) // { limit: 100 }
+ */
+function clampLimit(query: unknown, maxPageSize: number): unknown {
+	if (
+		typeof query !== 'object' || query === null || Array.isArray(query) ||
+		!Object.hasOwn(query, 'limit')
+	) {
+		return query;
+	}
+	const limit = (query as Record<string, unknown>).limit;
+	const size = typeof limit === 'number'
+		? limit
+		: typeof limit === 'string' && limit.trim() !== ''
+		? Number(limit)
+		: Number.NaN;
+	if (!Number.isInteger(size) || size <= maxPageSize) return query;
+	return { ...query, limit: maxPageSize };
+}
+
+/**
  * Checks a list request against the model: every filter must name a
  * declared filter of the same type with one of its operators and valid
- * values, and every sort key a sortable field.
+ * values, and every sort key a sortable field. A `limit` above
+ * `maxPageSize` is reduced to it, never refused.
  */
 export function parseList(
 	schema: ReturnType<typeof listQuerySchema>,
 	rules: ListRules,
 	query: unknown,
 ): ParsedList {
-	const result = schema.safeParse(query ?? {});
+	const result = schema.safeParse(
+		clampLimit(query ?? {}, rules.maxPageSize),
+	);
 	if (!result.success) {
 		throw new ModelInputError(
 			result.error.issues.map((issue) =>
@@ -536,7 +606,8 @@ export function parseList(
 /**
  * Reads the ids lookup filters match, one bounded query per lookup filter,
  * before `toMongo()` runs. `where` limits the searched collection, such as
- * `{ app }` so a lookup stays inside one application.
+ * `{ app }` so a lookup stays inside one application. It is joined with
+ * `$and`, never spread, so it may hold its own `$or` or `$and`.
  */
 export async function resolveLookups(
 	database: Db,
@@ -549,11 +620,11 @@ export async function resolveLookups(
 		const column = columnFor(rules.columns, model);
 		if (column.type !== 'text' || !column.lookup) continue;
 		const match = pattern(model.values[0]);
+		const search = {
+			$or: column.lookup.fields.map((name) => ({ [name]: match })),
+		};
 		const rows = await database.collection(column.lookup.collection).find(
-			{
-				...where,
-				$or: column.lookup.fields.map((name) => ({ [name]: match })),
-			},
+			Object.keys(where).length ? { $and: [where, search] } : search,
 			{ projection: { _id: 1 }, limit: LOOKUP_LIMIT + 1 },
 		).toArray();
 		if (rows.length > LOOKUP_LIMIT) {

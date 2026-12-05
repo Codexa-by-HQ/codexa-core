@@ -30,11 +30,39 @@ export async function toBytes(
 	return await readStream(file);
 }
 
+/**
+ * A safe file extension (no dot) from a MIME type's subtype, without
+ * parameters. Anything but a plain token (`/`, `..`, spaces) gives `'bin'`.
+ *
+ * @example
+ * extensionFromContentType('text/plain; charset=utf-8') // 'plain'
+ */
+export function extensionFromContentType(contentType?: string): string {
+	if (!contentType) return 'bin';
+	const slash = contentType.indexOf('/');
+	if (slash === -1) return 'bin';
+	const subtype = contentType.slice(slash + 1).split(';')[0].trim();
+	return /^[A-Za-z0-9][A-Za-z0-9.+-]{0,63}$/.test(subtype) &&
+			!subtype.includes('..')
+		? subtype
+		: 'bin';
+}
+
 // AWS Signature V4 helpers
+const UNRESERVED_BYTES: ReadonlySet<number> = new Set(
+	Array.from(
+		'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_.~',
+		(c) => c.charCodeAt(0),
+	),
+);
+const SLASH_BYTE = 0x2f;
+const utf8Encoder = new TextEncoder();
+
 /**
  * Percent-encode a string for use in AWS canonical URIs and query strings.
  *
- * Leaves RFC 3986 unreserved characters (`A-Z a-z 0-9 - _ . ~`) untouched.
+ * Encodes each UTF-8 byte as `%XX` (uppercase hex), except the RFC 3986
+ * unreserved characters (`A-Z a-z 0-9 - _ . ~`). `'é'` becomes `'%C3%A9'`.
  * Forward slashes are only encoded when `encodeSlash` is `true` (the default),
  * which is correct for query-string values.  Pass `false` when encoding a URI
  * path so that path segments remain separated by literal `/`.
@@ -43,16 +71,17 @@ export async function toBytes(
  * @param encodeSlash  Whether to encode `/` characters (default: `true`).
  */
 export function awsUriEncode(str: string, encodeSlash = true): string {
-	return str
-		.split('')
-		.map((c) => {
-			if (/[A-Za-z0-9\-_.~]/.test(c)) return c;
-			if (c === '/' && !encodeSlash) return '/';
-			return `%${
-				c.charCodeAt(0).toString(16).toUpperCase().padStart(2, '0')
-			}`;
-		})
-		.join('');
+	let out = '';
+	for (const byte of utf8Encoder.encode(str)) {
+		if (
+			UNRESERVED_BYTES.has(byte) || (byte === SLASH_BYTE && !encodeSlash)
+		) {
+			out += String.fromCharCode(byte);
+		} else {
+			out += `%${byte.toString(16).toUpperCase().padStart(2, '0')}`;
+		}
+	}
+	return out;
 }
 
 /**

@@ -116,9 +116,11 @@ export class Environment {
 	/**
 	 * Load environment variables and optionally validate them.
 	 *
-	 * 1. Reads `.env` file(s) from `paths` (merged left-to-right).
-	 * 2. Overlays `Deno.env` system vars (system always wins).
-	 * 3. If `schema` is provided, validates and parses - returns **typed config**.
+	 * 1. Reads `.env` file(s) from `paths` (merged left-to-right, later wins).
+	 * 2. Overlays `Deno.env` as it was when the call started (system wins).
+	 * 3. Exports file values to `Deno.env` for keys it lacks, after each file,
+	 *    so later files can expand `${VAR}` from earlier ones.
+	 * 4. If `schema` is provided, validates and parses - returns **typed config**.
 	 *
 	 * @returns The validated config when a schema is provided.
 	 *          Without a schema, returns the raw merged env as `Record<string,string>`.
@@ -142,16 +144,24 @@ export class Environment {
 
 		const pathList = Array.isArray(paths) ? paths : [paths];
 
-		// Step 1: Load .env files
-		// deno-lint-ignore no-explicit-any
-		let fileVars: Record<string, any> = {};
+		// Step 0: Snapshot the system env (earlier loadEnv() exports included)
+		const systemEnv = Deno.env.toObject();
+		// Deno.env.get/set ignore case on Windows, toObject() keys do not
+		const caseInsensitive = Deno.build.os === 'windows';
+		const normalizeKey = (key: string) =>
+			caseInsensitive ? key.toUpperCase() : key;
+		const systemKeys = new Set(Object.keys(systemEnv).map(normalizeKey));
+
+		// Step 1: Load .env files (later files win), exporting after each one
+		// so the next file can expand `${VAR}` from it
+		let fileVars: Record<string, string> = {};
 
 		if (loadFiles) {
 			for (const envPath of pathList) {
 				try {
 					const loaded = await envLoad({
 						envPath,
-						export: true,
+						export: false,
 					});
 					fileVars = { ...fileVars, ...loaded };
 					log.info(`Loaded env from: ${envPath}`);
@@ -159,14 +169,20 @@ export class Environment {
 					log.debug(
 						`Env file not found or unreadable: ${envPath} (skipped)`,
 					);
+					continue;
+				}
+				for (const [key, value] of Object.entries(fileVars)) {
+					if (!systemKeys.has(normalizeKey(key))) {
+						Deno.env.set(key, value);
+					}
 				}
 			}
 		}
 
-		// Step 2: Merge with system env (system wins)
+		// Step 2: Merge with the system snapshot (system wins)
 		const merged: Record<string, string> = {
 			...fileVars,
-			...Deno.env.toObject(),
+			...systemEnv,
 		};
 
 		// Step 3: Validate with schema (if provided)
@@ -247,10 +263,11 @@ export class Environment {
 		);
 	}
 
-	/** Read env var as a number, returning `defaultValue` if absent/NaN. */
+	/** Read env var as a number, `defaultValue` if absent, blank, or NaN. */
 	public number(key: string, defaultValue: number): number {
 		const raw = this.config[key] ?? Deno.env.get(key);
 		if (raw === undefined || raw === null) return defaultValue;
+		if (typeof raw === 'string' && raw.trim() === '') return defaultValue;
 		const parsed = Number(raw);
 		return Number.isNaN(parsed) ? defaultValue : parsed;
 	}

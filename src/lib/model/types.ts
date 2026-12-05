@@ -281,9 +281,12 @@ export interface ModelFilter {
 
 /** Paging and default order of a model's lists. */
 export interface ListOptions {
-	/** Rows per page when a request names none. Default 25. */
+	/**
+	 * Rows per page when a request names none. Default 25, at most
+	 * `maxPageSize`.
+	 */
 	readonly pageSize?: number;
-	/** Most rows one request may ask for. Default 100. */
+	/** Most rows one page returns. Default 100. A larger `limit` is reduced. */
 	readonly maxPageSize?: number;
 	/** Order when a request names none. Default newest `_id` first. */
 	readonly defaultSort?: {

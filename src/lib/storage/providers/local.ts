@@ -30,7 +30,7 @@ import type {
 	UploadOptions,
 	UploadResult,
 } from '../../../types/app.d.ts';
-import { toBytes } from '../helpers.ts';
+import { extensionFromContentType, toBytes } from '../helpers.ts';
 
 const log = createLogger('Codexa:Storage:Local');
 
@@ -69,10 +69,42 @@ export class LocalStorageProvider implements StorageProvider {
 	/**
 	 * Resolve the absolute filesystem path for a given storage key.
 	 *
+	 * Leading `/` and `\` are ignored, so `"//avatars/a.png"` lands in
+	 * `dir/avatars`. Throws for `..` segments, drive letters, NUL bytes, empty
+	 * keys, and anything else that resolves outside `dir`.
+	 *
 	 * @param key  Relative storage key (e.g. `"avatars/user_123.jpg"`).
+	 * @throws {Error} When the key is not a safe relative path.
 	 */
 	private resolveFilePath(key: string): string {
-		return path.join(this.dir, key);
+		const refuse = (reason: string): never => {
+			throw new Error(
+				`LocalStorageProvider: invalid storage key ${
+					JSON.stringify(key)
+				} (${reason}).`,
+			);
+		};
+		if (key.includes('\0')) refuse('contains a NUL byte');
+		const relative = key.replace(/^[\\/]+/, '');
+		if (/^[a-zA-Z]:/.test(relative) || path.isAbsolute(relative)) {
+			refuse('absolute paths are not allowed');
+		}
+		if (relative.split(/[\\/]/).includes('..')) {
+			refuse('".." segments are not allowed');
+		}
+
+		const root = path.resolve(this.dir);
+		const fullPath = path.resolve(root, relative);
+		const rel = path.relative(root, fullPath);
+		if (
+			rel === '' ||
+			rel === '..' ||
+			rel.startsWith(`..${path.SEPARATOR}`) ||
+			path.isAbsolute(rel)
+		) {
+			refuse('resolves outside the storage directory');
+		}
+		return fullPath;
 	}
 
 	/**
@@ -95,12 +127,11 @@ export class LocalStorageProvider implements StorageProvider {
 		options?: UploadOptions,
 	): Promise<UploadResult> {
 		const folder = options?.folder ?? '';
-		const ext = options?.contentType
-			? `.${options.contentType.split('/')[1] ?? 'bin'}`
-			: '.bin';
+		const ext = `.${extensionFromContentType(options?.contentType)}`;
 		const fileName = options?.fileName ?? `${generateId()}${ext}`;
 		const key = folder ? `${folder}/${fileName}` : fileName;
 
+		// Throws when folder / fileName would escape the storage directory
 		const fullPath = this.resolveFilePath(key);
 		await this.ensureDir(path.dirname(fullPath));
 
@@ -166,11 +197,14 @@ export class LocalStorageProvider implements StorageProvider {
 	 *
 	 * `Deno.errors.NotFound` is handled gracefully - a warning is logged and the method resolves without throwing.  All other errors propagate.
 	 *
+	 * @throws {Error} When `key` is not a safe path inside the storage dir.
+	 *
 	 * @param key  Relative storage key returned from `upload()`.
 	 */
 	async delete(key: string): Promise<void> {
+		const fullPath = this.resolveFilePath(key);
 		try {
-			await Deno.remove(this.resolveFilePath(key));
+			await Deno.remove(fullPath);
 			log.info(`Deleted: ${key}`);
 		} catch (err) {
 			if (!(err instanceof Deno.errors.NotFound)) throw err;
@@ -183,11 +217,14 @@ export class LocalStorageProvider implements StorageProvider {
 	 *
 	 * Uses `Deno.stat` - returns `true` when the stat succeeds, `false` on any error (including `NotFound` and permission errors).
 	 *
+	 * @throws {Error} When `key` is not a safe path inside the storage dir.
+	 *
 	 * @param key  Relative storage key to check.
 	 */
 	async exists(key: string): Promise<boolean> {
+		const fullPath = this.resolveFilePath(key);
 		try {
-			await Deno.stat(this.resolveFilePath(key));
+			await Deno.stat(fullPath);
 			return true;
 		} catch {
 			return false;
@@ -209,6 +246,7 @@ export class LocalStorageProvider implements StorageProvider {
 		_expiresIn?: number,
 		_transformation?: TransformationOptions,
 	): Promise<string> {
+		this.resolveFilePath(key); // throws for an unsafe key
 		return Promise.resolve(this.resolveUrl(key));
 	}
 
@@ -225,6 +263,7 @@ export class LocalStorageProvider implements StorageProvider {
 		key: string,
 		_transformation: TransformationOptions,
 	): string {
+		this.resolveFilePath(key); // throws for an unsafe key
 		return this.resolveUrl(key);
 	}
 
@@ -232,19 +271,23 @@ export class LocalStorageProvider implements StorageProvider {
 	 * **Not supported by the local provider.**
 	 *
 	 * The local filesystem has no publicly accessible upload endpoint, so
-	 * client-side direct upload is not possible.  This method always throws.
+	 * client-side direct upload is not possible.  The returned promise always
+	 * rejects.
 	 *
 	 * To use client-side direct upload switch to `cloudinary`, `imagekit`, or
 	 * `s3` as your `STORAGE_PROVIDER`.
 	 *
-	 * @throws {Error} Always - local provider does not support signed upload tokens.
+	 * @throws {Error} Always (as a rejected promise) - local provider does not
+	 *                 support signed upload tokens.
 	 */
 	getSignedUploadUrl(
 		_options: SignedUploadOptions,
 	): Promise<SignedUploadResult> {
-		throw new Error(
-			'LocalStorageProvider does not support client-side direct upload. ' +
-				'Switch STORAGE_PROVIDER to "cloudinary", "imagekit", or "s3" to use getSignedUploadUrl().',
+		return Promise.reject(
+			new Error(
+				'LocalStorageProvider does not support client-side direct upload. ' +
+					'Switch STORAGE_PROVIDER to "cloudinary", "imagekit", or "s3" to use getSignedUploadUrl().',
+			),
 		);
 	}
 }

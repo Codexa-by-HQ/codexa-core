@@ -86,6 +86,48 @@ interface AtomicStoreBackend extends IStore {
 		next: T,
 		options?: StoreSetOptions,
 	): Promise<boolean>;
+	addToSet(
+		key: string,
+		member: string,
+		options?: StoreSetOptions,
+	): Promise<boolean>;
+}
+
+/**
+ * A short jittered wait after a few Deno KV conflicts in a row, so writers
+ * in other processes cannot livelock.
+ */
+async function conflictBackoff(attempt: number): Promise<void> {
+	if (attempt < 3) return;
+	const ceiling = Math.min(50, 2 ** (attempt - 2));
+	await new Promise((resolve) =>
+		setTimeout(resolve, Math.random() * ceiling)
+	);
+}
+
+/** True when a stored value is a list of strings, the form of a set. */
+function isStringArray(value: unknown): value is string[] {
+	return Array.isArray(value) &&
+		value.every((item) => typeof item === 'string');
+}
+
+/**
+ * The expiry of a set after `addToSet()`, which never shrinks. `undefined`
+ * (no expiry) without a positive ttl, or when the live set (`current`, null
+ * if none) has no expiry.
+ *
+ * @example
+ * grownExpiry({ expiresAt: now + 90_000 }, { ttl: 30 }, now) // now + 90_000
+ */
+function grownExpiry(
+	current: { expiresAt?: number } | null,
+	options: StoreSetOptions | undefined,
+	now: number,
+): number | undefined {
+	const ttl = options?.ttl ?? options?.ex;
+	if (!ttl || ttl <= 0) return undefined;
+	if (current !== null && current.expiresAt === undefined) return undefined;
+	return Math.max(current?.expiresAt ?? 0, now + ttl * 1000);
 }
 
 function serializeStoreValue(value: unknown): string {
@@ -164,6 +206,24 @@ class MemoryStore implements AtomicStoreBackend {
 	get<T = unknown>(key: string): Promise<T | null> {
 		const entry = this.getEntry(key);
 		return Promise.resolve(entry ? (entry.value as T) : null);
+	}
+
+	addToSet(
+		key: string,
+		member: string,
+		options?: StoreSetOptions,
+	): Promise<boolean> {
+		// Synchronous, so concurrent callers can never interleave.
+		const entry = this.getEntry(key);
+		const current = entry && isStringArray(entry.value) ? entry : null;
+		const members = current ? [...(current.value as string[])] : [];
+		const added = !members.includes(member);
+		if (added) members.push(member);
+		this.store.set(key, {
+			value: members,
+			expiresAt: grownExpiry(current, options, Date.now()),
+		});
+		return Promise.resolve(added);
 	}
 
 	take<T = unknown>(key: string): Promise<T | null> {
@@ -310,6 +370,62 @@ end
 return 1
 `;
 
+/**
+ * Add ARGV[1] to the JSON string list at KEYS[1] (a new list replaces any
+ * other value). ARGV[2] is the ttl in seconds: expiry only grows, and 0 or
+ * a list without expiry gives none. Returns 1 if added, 0 if present.
+ */
+const REDIS_ADD_TO_SET_SCRIPT = `
+local raw = redis.call('GET', KEYS[1])
+local members = {}
+local valid = false
+if raw then
+	local ok, decoded = pcall(cjson.decode, raw)
+	if ok and type(decoded) == 'table' then
+		valid = true
+		local count = 0
+		for index, value in pairs(decoded) do
+			count = count + 1
+			if type(index) ~= 'number' or type(value) ~= 'string' then
+				valid = false
+				break
+			end
+		end
+		if valid and count ~= #decoded then valid = false end
+		if valid then members = decoded end
+	end
+end
+
+local added = 1
+for _, value in ipairs(members) do
+	if value == ARGV[1] then
+		added = 0
+		break
+	end
+end
+if added == 1 then table.insert(members, ARGV[1]) end
+
+local encoded = {}
+for index, value in ipairs(members) do
+	encoded[index] = cjson.encode(value)
+end
+local serialized = '[' .. table.concat(encoded, ',') .. ']'
+
+local requested = tonumber(ARGV[2]) or 0
+local current = -2
+if valid then current = redis.call('PTTL', KEYS[1]) end
+if requested <= 0 or current == -1 then
+	redis.call('SET', KEYS[1], serialized)
+else
+	local px = math.floor(requested * 1000)
+	if current > px then px = current end
+	if px < 1 then px = 1 end
+	redis.call('SET', KEYS[1], serialized, 'PX', px)
+end
+
+return added
+`;
+
 class RedisStore implements AtomicStoreBackend {
 	constructor(
 		// deno-lint-ignore no-explicit-any
@@ -356,6 +472,22 @@ class RedisStore implements AtomicStoreBackend {
 			serializeStoreValue(expected),
 			serializeStoreValue(next),
 			ttl && ttl > 0 ? String(ttl) : '',
+		);
+		return Number(result) === 1;
+	}
+
+	async addToSet(
+		key: string,
+		member: string,
+		options?: StoreSetOptions,
+	): Promise<boolean> {
+		const ttl = options?.ttl ?? options?.ex;
+		const result = await this.redis.eval(
+			REDIS_ADD_TO_SET_SCRIPT,
+			1,
+			key,
+			member,
+			ttl && ttl > 0 ? String(ttl) : '0',
 		);
 		return Number(result) === 1;
 	}
@@ -434,13 +566,18 @@ class DenoKvStore implements AtomicStoreBackend {
 	private readonly prefix: string;
 	private cleanupInterval: ReturnType<typeof setInterval> | null = null;
 	private readonly cleanupMs: number;
+	private closed = false;
+	/** The cleanup pass running now, so a second one never overlaps it. */
+	private cleanupRun: Promise<void> | null = null;
+	/** Read-then-write operations in progress, by key. */
+	private readonly keyQueues = new Map<string, Promise<unknown>>();
 
 	constructor(kv: Deno.Kv, prefix = 'store', cleanupIntervalMs = 60_000) {
 		this.kv = kv;
 		this.prefix = prefix;
 		this.cleanupMs = cleanupIntervalMs;
 		this.cleanupInterval = setInterval(
-			() => this.cleanup(),
+			() => this.runCleanup(),
 			this.cleanupMs,
 		);
 	}
@@ -449,16 +586,54 @@ class DenoKvStore implements AtomicStoreBackend {
 		return [this.prefix, key];
 	}
 
+	/**
+	 * Run `work` after earlier read-then-writes of the same key in this
+	 * process, so local callers never conflict. Idle queues are dropped.
+	 */
+	private async oneAtATime<T>(
+		key: string,
+		work: () => Promise<T>,
+	): Promise<T> {
+		const previous = this.keyQueues.get(key) ?? Promise.resolve();
+		const run = previous.then(work, work);
+		const settled = run.catch(() => undefined);
+		this.keyQueues.set(key, settled);
+		try {
+			return await run;
+		} finally {
+			if (this.keyQueues.get(key) === settled) this.keyQueues.delete(key);
+		}
+	}
+
+	/**
+	 * One cleanup pass from the interval. A failure (e.g. the database closed
+	 * under it) is logged, never left as an unhandled rejection.
+	 */
+	private runCleanup(): void {
+		if (this.closed || this.cleanupRun) return;
+		this.cleanupRun = this.cleanup()
+			.catch((error) => {
+				if (!this.closed) {
+					log.warn('Store: Deno KV cleanup failed', error);
+				}
+			})
+			.finally(() => {
+				this.cleanupRun = null;
+			});
+	}
+
 	private async cleanup(): Promise<void> {
 		const now = Date.now();
 		const iter = this.kv.list<KvEntry>({ prefix: [this.prefix] });
 		const toDelete: Deno.KvKey[] = [];
 		for await (const entry of iter) {
+			if (this.closed) return;
 			if (entry.value?.expiresAt && entry.value.expiresAt <= now) {
 				toDelete.push(entry.key);
 			}
 		}
 		for (const k of toDelete) {
+			if (this.closed) return;
 			await this.kv.delete(k);
 		}
 	}
@@ -541,16 +716,67 @@ class DenoKvStore implements AtomicStoreBackend {
 		return committed.ok;
 	}
 
+	async addToSet(
+		key: string,
+		member: string,
+		options?: StoreSetOptions,
+	): Promise<boolean> {
+		const parsedKey = this.parseKey(key);
+		return await this.oneAtATime(key, async () => {
+			for (let attempt = 0;; attempt++) {
+				await conflictBackoff(attempt);
+				const result = await this.kv.get<KvEntry>(parsedKey);
+				const now = Date.now();
+				const entry = result.value;
+				const current = entry !== null &&
+						(entry.expiresAt === undefined ||
+							entry.expiresAt > now) &&
+						isStringArray(entry.value)
+					? entry
+					: null;
+				const members = current ? [...(current.value as string[])] : [];
+				const added = !members.includes(member);
+				if (added) members.push(member);
+				const expiresAt = grownExpiry(current, options, now);
+				const setOptions: { expireIn?: number } = {};
+				if (expiresAt !== undefined) {
+					setOptions.expireIn = Math.max(1, expiresAt - now);
+				}
+				const committed = await this.kv.atomic()
+					.check(result)
+					.set(parsedKey, { value: members, expiresAt }, setOptions)
+					.commit();
+				if (committed.ok) return added;
+			}
+		});
+	}
+
 	async del(...keys: string[]): Promise<number> {
 		let deleted = 0;
 		for (const key of keys) {
-			const exists = await this.kv.get(this.parseKey(key));
-			if (exists.value !== null) {
-				await this.kv.delete(this.parseKey(key));
-				deleted++;
-			}
+			if (await this.deleteOne(key)) deleted++;
 		}
 		return deleted;
+	}
+
+	/**
+	 * Delete one key, true if this call removed it. Checked against the
+	 * read, so two concurrent deletes count once.
+	 */
+	private async deleteOne(key: string): Promise<boolean> {
+		const parsedKey = this.parseKey(key);
+		return await this.oneAtATime(key, async () => {
+			for (let attempt = 0;; attempt++) {
+				await conflictBackoff(attempt);
+				const result = await this.kv.get(parsedKey);
+				if (result.value === null) return false;
+				const committed = await this.kv.atomic()
+					.check(result)
+					.delete(parsedKey)
+					.commit();
+				if (committed.ok) return true;
+			}
+		});
 	}
 
 	async exists(...keys: string[]): Promise<number> {
@@ -568,18 +794,33 @@ class DenoKvStore implements AtomicStoreBackend {
 	}
 
 	async expire(key: string, seconds: number): Promise<number> {
-		const result = await this.kv.get<KvEntry>(this.parseKey(key));
-		if (result.value === null) return 0;
-		const entry = result.value;
-		if (entry.expiresAt && entry.expiresAt <= Date.now()) {
-			await this.kv.delete(this.parseKey(key));
-			return 0;
-		}
-		entry.expiresAt = Date.now() + seconds * 1000;
-		await this.kv.set(this.parseKey(key), entry, {
-			expireIn: seconds * 1000,
+		const parsedKey = this.parseKey(key);
+		// Checked against the read, so a concurrent set is never overwritten
+		return await this.oneAtATime(key, async () => {
+			for (let attempt = 0;; attempt++) {
+				await conflictBackoff(attempt);
+				const result = await this.kv.get<KvEntry>(parsedKey);
+				if (result.value === null) return 0;
+				const entry = result.value;
+				if (entry.expiresAt && entry.expiresAt <= Date.now()) {
+					const removed = await this.kv.atomic()
+						.check(result)
+						.delete(parsedKey)
+						.commit();
+					if (removed.ok) return 0;
+					continue;
+				}
+				const committed = await this.kv.atomic()
+					.check(result)
+					.set(
+						parsedKey,
+						{ ...entry, expiresAt: Date.now() + seconds * 1000 },
+						{ expireIn: seconds * 1000 },
+					)
+					.commit();
+				if (committed.ok) return 1;
+			}
 		});
-		return 1;
 	}
 
 	async ttl(key: string): Promise<number> {
@@ -660,13 +901,17 @@ class DenoKvStore implements AtomicStoreBackend {
 		return 'OK';
 	}
 
-	quit(): Promise<string> {
+	async quit(): Promise<string> {
+		if (this.closed) return 'OK';
+		this.closed = true;
 		if (this.cleanupInterval !== null) {
 			clearInterval(this.cleanupInterval);
 			this.cleanupInterval = null;
 		}
+		// A running pass stops at its next step: wait for it
+		await this.cleanupRun;
 		this.kv.close();
-		return Promise.resolve('OK');
+		return 'OK';
 	}
 }
 
@@ -710,6 +955,14 @@ class PrefixedStore implements AtomicStoreBackend {
 			next,
 			options,
 		);
+	}
+
+	addToSet(
+		key: string,
+		member: string,
+		options?: StoreSetOptions,
+	): Promise<boolean> {
+		return this.backend.addToSet(this.key(key), member, options);
 	}
 
 	del(...keys: string[]): Promise<number> {
@@ -808,6 +1061,21 @@ export interface StoreInstance extends IStore {
 		next: T,
 		options?: StoreSetOptions,
 	): Promise<boolean>;
+	/**
+	 * Atomically add `member` to the list of unique strings at `key`, true if
+	 * it was new. Any other value at `key` is replaced by a new list. Expiry
+	 * only grows, and without a `ttl` (or with 0), or when the list had no
+	 * expiry, it never expires.
+	 *
+	 * @example
+	 * await store.addToSet('seen', 'u1', { ttl: 60 }) // true
+	 * await store.get<string[]>('seen') // ['u1']
+	 */
+	addToSet(
+		key: string,
+		member: string,
+		options?: StoreSetOptions,
+	): Promise<boolean>;
 	getOrSet<T>(
 		key: string,
 		compute: () => Promise<T>,
@@ -859,6 +1127,15 @@ class ManagedStore implements StoreInstance {
 	): Promise<boolean> {
 		this.assertOpen();
 		return this.backend.compareAndSet(key, expected, next, options);
+	}
+
+	addToSet(
+		key: string,
+		member: string,
+		options?: StoreSetOptions,
+	): Promise<boolean> {
+		this.assertOpen();
+		return this.backend.addToSet(key, member, options);
 	}
 
 	del(...keys: string[]): Promise<number> {
@@ -1277,6 +1554,11 @@ export const store: {
 		next: T,
 		options?: StoreSetOptions,
 	): Promise<boolean>;
+	addToSet(
+		key: string,
+		member: string,
+		options?: StoreSetOptions,
+	): Promise<boolean>;
 	del(...keys: string[]): Promise<number>;
 	exists(...keys: string[]): Promise<number>;
 	expire(key: string, seconds: number): Promise<number>;
@@ -1314,6 +1596,12 @@ export const store: {
 		options?: StoreSetOptions,
 	): Promise<boolean> =>
 		getStore().compareAndSet(key, expected, next, options),
+
+	addToSet: (
+		key: string,
+		member: string,
+		options?: StoreSetOptions,
+	): Promise<boolean> => getStore().addToSet(key, member, options),
 
 	del: (...keys: string[]): Promise<number> => getStore().del(...keys),
 

@@ -255,16 +255,29 @@ const STORED = Object.freeze({
 	address: { city: 'Karachi', country: 'US', zip: '74000' },
 });
 
+/**
+ * Shop has timestamps(), so toUpdate() also sets updatedAt on any change.
+ * Checked here, then left out so the tests compare only what was sent.
+ */
+function shopUpdate(
+	changes: Record<string, unknown>,
+	current?: Record<string, unknown>,
+) {
+	const { updatedAt, ...rest } = Shop.toUpdate(changes, current).$set;
+	if (Object.keys(rest).length) assertInstanceOf(updatedAt, Date);
+	return { $set: rest };
+}
+
 Deno.test('toUpdate: plain values are set as sent, without the stored record', () => {
 	const changes = { title: 'New', tags: ['a'], lines: [{ sku: 's', qty: 1 }] };
 	assertEquals(Shop.needsRecord(changes), false);
-	assertEquals(Shop.toUpdate(changes), { $set: changes });
+	assertEquals(shopUpdate(changes), { $set: changes });
 	// Records and lists are values, never merged by key.
 	assertEquals(Shop.needsRecord({ meta: { color: 'red' } }), false);
-	assertEquals(Shop.toUpdate({ meta: { color: 'red' } }), {
+	assertEquals(shopUpdate({ meta: { color: 'red' } }), {
 		$set: { meta: { color: 'red' } },
 	});
-	assertEquals(Shop.toUpdate({ title: undefined, tags: ['b'] }), {
+	assertEquals(shopUpdate({ title: undefined, tags: ['b'] }), {
 		$set: { tags: ['b'] },
 	});
 });
@@ -273,11 +286,11 @@ Deno.test('toUpdate: a nested object keeps the keys a request leaves out', () =>
 	const changes = Shop.update.parse({ address: { city: 'Lahore' } });
 	assertEquals(Shop.needsRecord(changes), true);
 	// country stays US: no default overwrites it, and zip stays too.
-	assertEquals(Shop.toUpdate(changes, STORED), {
+	assertEquals(shopUpdate(changes, STORED), {
 		$set: { 'address.city': 'Lahore' },
 	});
 	assertEquals(
-		Shop.toUpdate({ title: 'T', address: { zip: '1', country: 'PK' } }, STORED),
+		shopUpdate({ title: 'T', address: { zip: '1', country: 'PK' } }, STORED),
 		{ $set: { title: 'T', 'address.zip': '1', 'address.country': 'PK' } },
 	);
 });
@@ -285,7 +298,7 @@ Deno.test('toUpdate: a nested object keeps the keys a request leaves out', () =>
 Deno.test('toUpdate: a nested object the record lacks is created whole', () => {
 	// geo is absent: it must be complete, and it is set whole.
 	assertEquals(
-		Shop.toUpdate({ address: { geo: { lat: 1, lng: 2 } } }, STORED),
+		shopUpdate({ address: { geo: { lat: 1, lng: 2 } } }, STORED),
 		{ $set: { 'address.geo': { lat: 1, lng: 2 } } },
 	);
 	const error = assertThrows(
@@ -295,7 +308,7 @@ Deno.test('toUpdate: a nested object the record lacks is created whole', () => {
 	assert(error.issues.some((issue) => issue.startsWith('address.geo.lng:')));
 	// geo is stored: one key changes.
 	const withGeo = { ...STORED, address: { ...STORED.address, geo: { lat: 1, lng: 2 } } };
-	assertEquals(Shop.toUpdate({ address: { geo: { lat: 5 } } }, withGeo), {
+	assertEquals(shopUpdate({ address: { geo: { lat: 5 } } }, withGeo), {
 		$set: { 'address.geo.lat': 5 },
 	});
 	// billing is absent: a partial one is refused, a whole one gets defaults.
@@ -304,7 +317,7 @@ Deno.test('toUpdate: a nested object the record lacks is created whole', () => {
 		ModelInputError,
 		'billing.city',
 	);
-	assertEquals(Shop.toUpdate({ billing: { city: 'Quetta' } }, STORED), {
+	assertEquals(shopUpdate({ billing: { city: 'Quetta' } }, STORED), {
 		$set: { billing: { city: 'Quetta', country: 'PK' } },
 	});
 });
@@ -334,7 +347,7 @@ Deno.test('toUpdate: undeclared and inherited keys are never written', () => {
 	const changes = JSON.parse(
 		'{"address":{"city":"L","__proto__":{"polluted":true},"$where":"1","a.b":1}}',
 	);
-	assertEquals(Shop.toUpdate(changes, STORED), {
+	assertEquals(shopUpdate(changes, STORED), {
 		$set: { 'address.city': 'L' },
 	});
 	assertEquals(({} as Record<string, unknown>).polluted, undefined);

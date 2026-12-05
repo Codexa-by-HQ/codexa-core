@@ -33,8 +33,13 @@
  * ```
  *
  * ### 3. Signed delivery URL (`getSignedUrl`)
- * Time-limited URL for accessing a **private** asset. The expiry and
- * optional transformation are baked into the URL signature.
+ * SDK-compatible signed URL for a **private** asset; the optional
+ * transformation is signed too. Cloudinary signed URLs do **not** expire,
+ * so `expiresIn` is not enforced (that needs token-based authentication).
+ *
+ * `isPublic: false` uploads use `type: 'authenticated'` and return a key
+ * like `image/authenticated/v1712345678/private/doc`, which `getSignedUrl`,
+ * `delete` and `exists` accept.
  *
  * ### 4. Public transformation URL (`getTransformedUrl`)
  * Unsigned URL with on-the-fly resize / crop / format conversion.
@@ -78,7 +83,7 @@
 
 import { createLogger } from '../../../utils/logger.ts';
 import { generateId } from '../../../utils/crypto.ts';
-import { hmacSha1, sha1 } from '../../../utils/hash.ts';
+import { createHashBase64, hmacSha1, sha1 } from '../../../utils/hash.ts';
 import type {
 	AssetType,
 	SignedUploadOptions,
@@ -100,12 +105,48 @@ interface CloudinaryUploadResponse {
 	bytes: number;
 	format: string;
 	resource_type: string;
+	/** Delivery type (`upload`, `authenticated`, `private`). */
+	type?: string;
+	version?: number;
 	width?: number;
 	height?: number;
 	/** Duration in seconds (video assets). */
 	duration?: number;
 	bit_rate?: number;
 	frame_rate?: number;
+}
+
+/**
+ * A storage key split into its delivery parts.
+ *
+ * @example
+ * { "resourceType": "image", "type": "authenticated",
+ *   "version": "1712345678", "publicId": "private/doc" }
+ */
+interface ParsedKey {
+	publicId: string;
+	/** Known only for keys of non-public uploads. */
+	resourceType?: string;
+	/** Delivery type, `upload` when undefined. */
+	type?: string;
+	version?: string;
+}
+
+/** Resource types tried, in order, when a key does not name one. */
+const DELETE_RESOURCE_TYPES = ['image', 'video', 'raw'] as const;
+
+/**
+ * Key of a non-public upload, in the SDKs' "preloaded file" format, e.g.
+ * `image/authenticated/v1712345678/private/doc`.
+ */
+const TYPED_KEY_RE =
+	/^(image|video|raw)\/(authenticated|private)\/v(\d+)\/(.+)$/;
+
+/** Split a storage key. A plain `public_id` key gives only `publicId`. */
+function parseKey(key: string): ParsedKey {
+	const m = TYPED_KEY_RE.exec(key);
+	if (!m) return { publicId: key };
+	return { resourceType: m[1], type: m[2], version: m[3], publicId: m[4] };
 }
 
 // Provider
@@ -199,8 +240,15 @@ export class CloudinaryStorageProvider implements StorageProvider {
 		options?: UploadOptions,
 	): UploadResult {
 		const resourceType = this.resolveResourceType(options?.assetType);
+		// Non-public keys carry what getSignedUrl/delete/exists need
+		const deliveryType = json.type ?? 'authenticated';
+		const key = options?.isPublic === false && deliveryType !== 'upload'
+			? `${json.resource_type ?? resourceType}/${deliveryType}/v${
+				json.version ?? 1
+			}/${json.public_id}`
+			: json.public_id;
 		return {
-			key: json.public_id,
+			key,
 			size: json.bytes,
 			contentType: options?.contentType ??
 				`${resourceType}/${json.format}`,
@@ -241,6 +289,8 @@ export class CloudinaryStorageProvider implements StorageProvider {
 				.map((t) => this.buildTransformString(t))
 				.join('|');
 		}
+		// Private assets: only reachable through signed delivery URLs
+		if (options?.isPublic === false) sigParams['type'] = 'authenticated';
 
 		const signature = await this.buildSignature(sigParams);
 
@@ -260,6 +310,7 @@ export class CloudinaryStorageProvider implements StorageProvider {
 		if (options?.tags?.length) form.append('tags', options.tags.join(','));
 		if (options?.overwrite) form.append('overwrite', 'true');
 		if (sigParams['eager']) form.append('eager', sigParams['eager']);
+		if (sigParams['type']) form.append('type', sigParams['type']);
 
 		const res = await fetch(this.uploadUrl(resourceType), {
 			method: 'POST',
@@ -321,48 +372,89 @@ export class CloudinaryStorageProvider implements StorageProvider {
 	}
 
 	/**
-	 * Delete an asset from Cloudinary by its `public_id`.
+	 * Call the destroy endpoint for one resource type.
 	 *
-	 * Note: this method always routes through the `image/destroy` endpoint.
-	 * For video assets use the Cloudinary Admin API directly if you need
-	 * resource-type-aware deletion at scale.
-	 *
-	 * @param key  The `public_id` returned in {@link UploadResult.key}.
+	 * @returns `true` when Cloudinary answered `result: 'ok'`, `false` for
+	 *          `result: 'not found'`.
+	 * @throws  On HTTP errors or any other `result`.
 	 */
-	async delete(key: string): Promise<void> {
+	private async destroy(
+		resourceType: string,
+		publicId: string,
+		type?: string,
+	): Promise<boolean> {
 		const timestamp = String(Math.floor(Date.now() / 1000));
-		const signature = await this.buildSignature({
-			public_id: key,
+		const params: Record<string, string> = {
+			public_id: publicId,
 			timestamp,
-		});
+		};
+		if (type) params['type'] = type;
+		const signature = await this.buildSignature(params);
 
 		const form = new FormData();
-		form.append('public_id', key);
+		form.append('public_id', publicId);
+		if (type) form.append('type', type);
 		form.append('api_key', this.apiKey);
 		form.append('timestamp', timestamp);
 		form.append('signature', signature);
 
 		const res = await fetch(
-			`https://api.cloudinary.com/v1_1/${this.cloudName}/image/destroy`,
+			`https://api.cloudinary.com/v1_1/${this.cloudName}/${resourceType}/destroy`,
 			{ method: 'POST', body: form },
 		);
 		if (!res.ok) {
 			throw new Error(`Cloudinary delete failed (${res.status})`);
 		}
-		log.info(`Deleted: ${key}`);
+		const json = (await res.json()) as { result?: string };
+		if (json.result === 'ok') return true;
+		if (json.result === 'not found') return false;
+		throw new Error(
+			`Cloudinary delete failed: unexpected result "${json.result}"`,
+		);
+	}
+
+	/**
+	 * Delete an asset from Cloudinary by its storage key.
+	 *
+	 * A non-public key names its resource and delivery type. For a plain
+	 * `public_id`, the `image`, `video` and `raw` endpoints are tried in turn
+	 * until one answers `ok`. If none finds it, the call resolves with a
+	 * warning. HTTP errors and any other `result` throw.
+	 *
+	 * @param key  The key returned in {@link UploadResult.key}.
+	 */
+	async delete(key: string): Promise<void> {
+		const parsed = parseKey(key);
+		const resourceTypes = parsed.resourceType
+			? [parsed.resourceType]
+			: DELETE_RESOURCE_TYPES;
+		for (const resourceType of resourceTypes) {
+			if (
+				await this.destroy(resourceType, parsed.publicId, parsed.type)
+			) {
+				log.info(`Deleted: ${key}`);
+				return;
+			}
+		}
+		log.warn(`Not found for deletion: ${key} (nothing deleted)`);
 	}
 
 	/**
 	 * Check whether a Cloudinary asset exists by querying the Resources API.
 	 *
 	 * Uses HTTP Basic auth (apiKey:apiSecret).  Returns `true` when the API
-	 * responds with HTTP 200, `false` for 404 or any other status.
+	 * responds with HTTP 200, `false` for 404 or any other status.  Plain
+	 * `public_id` keys are looked up as `image/upload`; keys of non-public
+	 * uploads use the resource and delivery type they carry.
 	 *
-	 * @param key  The `public_id` to look up.
+	 * @param key  The key returned in {@link UploadResult.key}.
 	 */
 	async exists(key: string): Promise<boolean> {
+		const parsed = parseKey(key);
+		const resourceType = parsed.resourceType ?? 'image';
+		const type = parsed.type ?? 'upload';
 		const res = await fetch(
-			`https://api.cloudinary.com/v1_1/${this.cloudName}/resources/image/upload/${key}`,
+			`https://api.cloudinary.com/v1_1/${this.cloudName}/resources/${resourceType}/${type}/${parsed.publicId}`,
 			{
 				headers: {
 					Authorization: `Basic ${
@@ -377,31 +469,65 @@ export class CloudinaryStorageProvider implements StorageProvider {
 	/**
 	 * Generate a Cloudinary **signed delivery** URL for an existing asset.
 	 *
-	 * The signature covers the optional transformation segment, the asset key,
-	 * and the expiry timestamp, producing a URL that Cloudinary will serve only
-	 * until `expiresAt`.  Use this for private / authenticated assets.
+	 * Same algorithm as the official SDKs (`cloudinary.url(id, { sign_url })`):
+	 * `s--` + the first 8 characters of
+	 * base64url(SHA-1(`<transformation>/<public_id>` + apiSecret)) + `--`,
+	 * right after `/<resource_type>/<type>/`. A public_id with a folder also
+	 * gets an unsigned `v1` segment. Plain keys are delivered as
+	 * `image/upload`; non-public keys use the types and version they carry.
 	 *
-	 * @param key            The `public_id` of the asset.
-	 * @param expiresIn      Seconds until expiry (default 3600).
+	 * **`expiresIn` is not enforced**: Cloudinary signed URLs do not expire
+	 * (that needs token-based authentication).
+	 *
+	 * @example
+	 * await provider.getSignedUrl('avatars/u1')
+	 * // 'https://res.cloudinary.com/demo/image/upload/s--<sig>--/v1/avatars/u1'
+	 *
+	 * @param key            The key returned in {@link UploadResult.key}.
+	 * @param _expiresIn     Accepted for interface compatibility; ignored.
 	 * @param transformation Optional on-the-fly transformation baked into the URL.
-	 * @returns              A fully signed `https://res.cloudinary.com/…` URL.
+	 * @returns              A signed `https://res.cloudinary.com/…` URL.
 	 */
 	async getSignedUrl(
 		key: string,
-		expiresIn = 3600,
+		_expiresIn = 3600,
 		transformation?: TransformationOptions,
 	): Promise<string> {
-		const expiry = Math.floor(Date.now() / 1000) + expiresIn;
+		const parsed = parseKey(key);
+		const resourceType = parsed.resourceType ?? 'image';
+		const type = parsed.type ?? 'upload';
+
 		const transforms = transformation
-			? `/${this.buildTransformString(transformation)}`
+			? this.buildTransformString(transformation).replace(
+				/([^:])\/\//g,
+				'$1/',
+			)
 			: '';
-		const toSign = `${
-			transforms ? transforms + '/' : ''
-		}${key}${expiry}${this.apiSecret}`;
-		const sig = (await sha1(toSign)).slice(0, 8);
-		const baseUrl =
-			`https://res.cloudinary.com/${this.cloudName}/image/upload`;
-		return `${baseUrl}${transforms}/s--${sig}--/e_${expiry}/${key}`;
+		const source = encodeCloudinarySource(parsed.publicId);
+		const version = parsed.version
+			? `v${parsed.version}`
+			: source.includes('/') && !/^v[0-9]+/.test(source)
+			? 'v1'
+			: '';
+
+		const toSign = [transforms, source].filter(Boolean).join('/');
+		const digest = await createHashBase64(
+			'SHA-1',
+			`${toSign}${this.apiSecret}`,
+		);
+		const signature = `s--${
+			digest.slice(0, 8).replace(/\//g, '_').replace(/\+/g, '-')
+		}--`;
+
+		return [
+			`https://res.cloudinary.com/${this.cloudName}`,
+			resourceType,
+			type,
+			signature,
+			transforms,
+			version,
+			source,
+		].filter(Boolean).join('/');
 	}
 
 	/**
@@ -528,3 +654,22 @@ export class CloudinaryStorageProvider implements StorageProvider {
 
 // Re-export the hmacSha1 import so the module graph stays clean
 export { hmacSha1 };
+
+/**
+ * Percent-encode a public_id like the SDKs do for delivery URLs, keeping
+ * `/` and `:` literal.
+ *
+ * @example
+ * encodeCloudinarySource('my folder/a:b') // 'my%20folder/a:b'
+ */
+function encodeCloudinarySource(publicId: string): string {
+	let decoded = publicId;
+	try {
+		decoded = decodeURIComponent(publicId);
+	} catch {
+		// Not valid percent-encoding: encode the raw string
+	}
+	return encodeURIComponent(decoded)
+		.replace(/%3A/g, ':')
+		.replace(/%2F/g, '/');
+}

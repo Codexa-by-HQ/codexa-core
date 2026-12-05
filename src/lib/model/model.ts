@@ -8,7 +8,7 @@
 import { ObjectId } from 'mongodb';
 import type { Collection, Db, Document, IndexDescription } from 'mongodb';
 import { z } from '@zod/zod';
-import type { ModelField } from './field.ts';
+import { isStampedOnUpdate, type ModelField } from './field.ts';
 import {
 	listQuerySchema,
 	type ListRules,
@@ -220,6 +220,9 @@ export interface Model<
 	 *   object, and a refused merge throws `ModelInputError`.
 	 * - When the record has no such object yet, the merged object is the
 	 *   sent one, with its defaults, and it is set whole.
+	 * - With `timestamps()`, any change also sets `updatedAt` to now, unless
+	 *   the changes send it. An update that changes nothing stays
+	 *   `{ $set: {} }`.
 	 *
 	 * `current` is the stored record, read in the request's scope. It is
 	 * needed only when `needsRecord(changes)` is true.
@@ -807,6 +810,10 @@ export function defineModel<
 		notesForObject(target, publicNotes);
 	}
 
+	// Only the updatedAt of timestamps() is stamped, not a hand written one
+	const stampsUpdatedAt = Object.hasOwn(fields, 'updatedAt') &&
+		isStampedOnUpdate(fields.updatedAt);
+
 	const page = z.object({
 		items: z.array(view),
 		total: z.number().int(),
@@ -890,6 +897,12 @@ export function defineModel<
 					result.data,
 					definition.schema,
 				);
+			}
+			if (
+				stampsUpdatedAt && Object.keys(set).length &&
+				!Object.hasOwn(set, 'updatedAt')
+			) {
+				set.updatedAt = new Date();
 			}
 			return Object.freeze({ $set: set });
 		},

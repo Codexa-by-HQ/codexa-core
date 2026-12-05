@@ -59,12 +59,24 @@ export function randomBytesRaw(length: number): Uint8Array {
 	return bytes;
 }
 
-/** Generate a random numeric OTP code. */
+/**
+ * Generate a random numeric OTP code.
+ *
+ * Bytes >= 250 are skipped, so `byte % 10` has no modulo bias.
+ *
+ * @example
+ * generateOtp(6) // '492817'
+ */
 export function generateOtp(length = 6): string {
-	const digits = '0123456789';
-	const bytes = new Uint8Array(length);
-	crypto.getRandomValues(bytes);
-	return Array.from(bytes, (b) => digits[b % digits.length]).join('');
+	let otp = '';
+	while (otp.length < length) {
+		const bytes = new Uint8Array(length - otp.length);
+		crypto.getRandomValues(bytes);
+		for (const b of bytes) {
+			if (b < 250) otp += String(b % 10);
+		}
+	}
+	return otp;
 }
 
 // Base32 Encode/Decode (RFC 4648)

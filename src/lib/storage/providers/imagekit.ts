@@ -97,6 +97,19 @@ interface ImageKitUploadResponse {
 	thumbnailUrl?: string;
 }
 
+/**
+ * One entry of the ImageKit List & Search Files API response.
+ *
+ * @example
+ * { "fileId": "abc", "filePath": "/avatars/user.jpg", "type": "file" }
+ */
+interface ImageKitFileListItem {
+	fileId?: string;
+	filePath?: string;
+	/** Entry kind. Only `file` entries are matched. */
+	type?: string;
+}
+
 // Provider
 /**
  * ImageKit {@link StorageProvider}.
@@ -170,7 +183,9 @@ export class ImageKitStorageProvider implements StorageProvider {
 		const data = await toBytes(file);
 		const contentType = options?.contentType ?? 'application/octet-stream';
 		const ext = contentType.split('/')[1] ?? 'bin';
-		const fileName = options?.fileName ?? `${generateId()}.${ext}`;
+		// `customId` is used verbatim as the file name (no random suffix)
+		const fileName = options?.customId ?? options?.fileName ??
+			`${generateId()}.${ext}`;
 
 		const form = new FormData();
 		form.append('file', new Blob([data], { type: contentType }), fileName);
@@ -178,9 +193,7 @@ export class ImageKitStorageProvider implements StorageProvider {
 		form.append('publicKey', this.publicKey);
 		if (options?.folder) form.append('folder', options.folder);
 		if (options?.tags?.length) form.append('tags', options.tags.join(','));
-		if (options?.customId) {
-			form.append('customCoordinates', options.customId);
-		}
+		if (options?.customId) form.append('useUniqueFileName', 'false');
 		if (options?.overwrite !== undefined) {
 			form.append('overwriteFile', String(options.overwrite));
 		}
@@ -272,48 +285,97 @@ export class ImageKitStorageProvider implements StorageProvider {
 	}
 
 	/**
-	 * Delete an ImageKit file by its `fileId`.
+	 * Look up a file's `fileId` by its exact `filePath`, searching the parent
+	 * folder by name with the List & Search Files API.
 	 *
-	 * **Important:** `key` here must be the `fileId` (i.e. `result.publicId`)
-	 * returned from `upload()`, **not** the `filePath`.  The Admin API requires
-	 * the fileId for deletion.
+	 * @example
+	 * await this.findFileIdByPath('/avatars/user.jpg') // 'abc', or undefined
+	 */
+	private async findFileIdByPath(
+		filePath: string,
+	): Promise<string | undefined> {
+		const normalized = filePath.startsWith('/') ? filePath : `/${filePath}`;
+		const slash = normalized.lastIndexOf('/');
+		const folder = normalized.slice(0, slash + 1);
+		const name = normalized.slice(slash + 1);
+		const quoted = name.replace(/\\/g, '\\\\').replace(/"/g, '\\"');
+
+		const url = new URL('https://api.imagekit.io/v1/files');
+		url.searchParams.set('path', folder);
+		url.searchParams.set('searchQuery', `name = "${quoted}"`);
+
+		const res = await fetch(url, {
+			headers: { Authorization: this.authHeader },
+		});
+		if (!res.ok) {
+			throw new Error(`ImageKit file lookup failed (${res.status})`);
+		}
+		const files = (await res.json()) as ImageKitFileListItem[];
+		return files.find((f) =>
+			f.filePath === normalized && (f.type ?? 'file') === 'file'
+		)?.fileId;
+	}
+
+	/**
+	 * Delete an ImageKit file.
 	 *
-	 * 404 responses are silently ignored - the file may have already been
-	 * deleted externally.
+	 * Accepts the `filePath` ({@link UploadResult.key}, looked up first) or
+	 * the `fileId` (`UploadResult.publicId`). A key with `/` or `.` is a path.
+	 * A missing file resolves with a warning. Other HTTP errors throw.
 	 *
-	 * @param key  The `fileId` (= `UploadResult.publicId`) of the asset.
+	 * @param key  `UploadResult.key` (filePath) or `UploadResult.publicId` (fileId).
 	 */
 	async delete(key: string): Promise<void> {
-		const res = await fetch(`https://api.imagekit.io/v1/files/${key}`, {
+		const fileId = isImageKitFileId(key)
+			? key
+			: await this.findFileIdByPath(key);
+		if (!fileId) {
+			log.warn(`Not found for deletion: ${key} (nothing deleted)`);
+			return;
+		}
+
+		const res = await fetch(`https://api.imagekit.io/v1/files/${fileId}`, {
 			method: 'DELETE',
 			headers: { Authorization: this.authHeader },
 		});
-		if (!res.ok && res.status !== 404) {
+		if (res.status === 404) {
+			await res.body?.cancel();
+			log.warn(`Not found for deletion: ${key} (nothing deleted)`);
+			return;
+		}
+		if (!res.ok) {
 			throw new Error(`ImageKit delete failed (${res.status})`);
 		}
+		await res.body?.cancel();
 		log.info(`Deleted: ${key}`);
 	}
 
 	/**
-	 * Check whether an ImageKit file exists by querying its details endpoint.
+	 * Check whether an ImageKit file exists.
 	 *
-	 * @param key  The `fileId` (= `UploadResult.publicId`) to look up.
-	 * @returns    `true` when HTTP 200, `false` for 404 or other statuses.
+	 * @param key  `UploadResult.key` (filePath) or `UploadResult.publicId` (fileId).
+	 * @returns    `true` when the file exists, `false` otherwise (including
+	 *             any non-200 answer from the details endpoint).
+	 * @throws {Error} When the path lookup request fails.
 	 */
 	async exists(key: string): Promise<boolean> {
+		if (!isImageKitFileId(key)) {
+			return (await this.findFileIdByPath(key)) !== undefined;
+		}
 		const res = await fetch(
 			`https://api.imagekit.io/v1/files/${key}/details`,
 			{ headers: { Authorization: this.authHeader } },
 		);
+		await res.body?.cancel();
 		return res.status === 200;
 	}
 
 	/**
 	 * Generate a **signed delivery** URL for an existing ImageKit file.
 	 *
-	 * The HMAC-SHA1 signature covers the optional transformation path,
-	 * file path, and expiry - producing a URL that ImageKit validates on
-	 * each request.  Use this for private / authenticated files.
+	 * Same as the official SDK (`imagekit.url({ signed: true })`): HMAC-SHA1,
+	 * with the private key, of the URL without `urlEndpoint/` plus the expiry.
+	 * Path transformations (`/tr:…/`) are signed too.
 	 *
 	 * @param key            The `filePath` returned in {@link UploadResult.key}.
 	 * @param expiresIn      Seconds until expiry (default 3600).
@@ -331,12 +393,22 @@ export class ImageKitStorageProvider implements StorageProvider {
 			? `/tr:${this.buildTransformString(transformation)}`
 			: '';
 		const filePath = key.startsWith('/') ? key : `/${key}`;
-		// ImageKit signed URL: HMAC-SHA1( transforms + path + expiry, privateKey )
-		const signature = await hmacSha1(
-			this.privateKey,
-			`${transforms}${filePath}${expiry}`,
-		);
-		return `${this.urlEndpoint}${transforms}${filePath}?ik-t=${expiry}&ik-s=${signature}`;
+
+		// Let the URL parser percent-encode the path, as the SDK does
+		const url = new URL(this.urlEndpoint);
+		url.pathname = `${
+			url.pathname.replace(/\/$/, '')
+		}${transforms}${filePath}`;
+		const toSign = `${
+			url.href.replace(`${this.urlEndpoint}/`, '')
+		}${expiry}`;
+		const signature = await hmacSha1(this.privateKey, toSign);
+
+		url.search = new URLSearchParams({
+			'ik-t': String(expiry),
+			'ik-s': signature,
+		}).toString();
+		return url.href;
 	}
 
 	/**
@@ -418,7 +490,9 @@ export class ImageKitStorageProvider implements StorageProvider {
 
 		const contentType = options.contentType ?? 'application/octet-stream';
 		const ext = contentType.split('/')[1] ?? 'bin';
-		const fileName = options.fileName ?? `${generateId()}.${ext}`;
+		// `customId` is used verbatim as the file name (no random suffix)
+		const fileName = options.customId ?? options.fileName ??
+			`${generateId()}.${ext}`;
 		const folder = options.folder ?? '/';
 
 		// Normalise folder to ensure leading slash
@@ -435,6 +509,7 @@ export class ImageKitStorageProvider implements StorageProvider {
 			folder: normFolder,
 		};
 		if (options.tags?.length) fields['tags'] = options.tags.join(',');
+		if (options.customId) fields['useUniqueFileName'] = 'false';
 		if (options.overwrite !== undefined) {
 			fields['overwriteFile'] = String(options.overwrite);
 		}
@@ -464,4 +539,15 @@ export class ImageKitStorageProvider implements StorageProvider {
 			publicUrl,
 		};
 	}
+}
+
+/**
+ * True for a `fileId`, false for a `filePath`. Upload paths always contain
+ * `/`, and file ids never contain `/` or `.`.
+ *
+ * @example
+ * isImageKitFileId('598821f949c0a938d57563bd') // true
+ */
+function isImageKitFileId(key: string): boolean {
+	return key.length > 0 && !key.includes('/') && !key.includes('.');
 }

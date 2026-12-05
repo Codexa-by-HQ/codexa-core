@@ -62,9 +62,20 @@ export function field<
 	return Object.freeze({ schema, notes: Object.freeze({ ...given }) });
 }
 
+/** The `updatedAt` fields of `timestamps()`, which `toUpdate()` stamps. */
+const STAMPED_ON_UPDATE = new WeakSet<ModelField>();
+
+/** True for the `updatedAt` field of `timestamps()`. */
+export function isStampedOnUpdate(definition: ModelField): boolean {
+	return STAMPED_ON_UPDATE.has(definition);
+}
+
 /**
  * The standard `createdAt` and `updatedAt` fields, set by the server with
  * the current time. Pass notes to filter or sort by them.
+ *
+ * Both default to now when `schema` parses a new record. `toUpdate()` also
+ * sets `updatedAt` on any change, unless the update sends it.
  *
  * @example
  * defineModel('notes', {
@@ -79,8 +90,13 @@ export function timestamps<
 	createdAt: ModelField<z.ZodDefault<z.ZodDate>, CreatedNotes>;
 	updatedAt: ModelField<z.ZodDefault<z.ZodDate>, UpdatedNotes>;
 } {
+	const updatedAt = field(
+		date().default(() => new Date()),
+		notes.updatedAt,
+	);
+	STAMPED_ON_UPDATE.add(updatedAt);
 	return {
 		createdAt: field(date().default(() => new Date()), notes.createdAt),
-		updatedAt: field(date().default(() => new Date()), notes.updatedAt),
+		updatedAt,
 	};
 }

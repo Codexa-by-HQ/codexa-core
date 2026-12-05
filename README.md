@@ -161,6 +161,8 @@ const config = await env.loadEnv({
 const port = config.PORT
 ```
 
+With several files (`paths: ['.env', '.env.local']`), later files win, and the process environment wins over every file. File values are exported to `Deno.env` only for keys it does not already define.
+
 ## Logger
 
 ```ts
@@ -172,6 +174,8 @@ log.error('request failed', { requestId: 'r1' })
 ```
 
 Set the log level and optional file output with logger configuration or environment variables such as LOG_LEVEL, LOG_FILE_ENABLED, and LOG_DIR.
+
+With `createLogger(name, { production: true })`, each entry is one JSON line. Serialization never throws: circular references become `"[Circular]"`, BigInts become strings, and errors become `{ name, message, stack }`.
 
 ## MongoDB and Redis connections
 
@@ -244,6 +248,8 @@ Named registry stores automatically receive a `<name>:` key prefix unless `keyPr
 
 Injected Redis clients are caller-owned by default, so closing one plugin store does not disconnect other users of the client. Set `closeRedisClientOnClose: true` only when the store owns a dedicated client. The legacy `initializeStore()` API keeps its previous behavior and owns its Redis client unless explicitly configured otherwise.
 
+Every store also has atomic `take()` (read and delete), `compareAndSet()`, and `addToSet()` (add a string to a list of unique strings). `addToSet()` only extends the key's expiry, and without a `ttl` the key never expires. On Deno KV, `addToSet()`, `expire()`, and `del()` on one key run one at a time within a process, and conflicts with other processes are retried until they succeed.
+
 The original singleton API remains the default application-store shorthand:
 
 ```ts
@@ -284,6 +290,8 @@ await usersCache.invalidateTag('user:u1')
 ```
 
 Every cache captures its configured store instance. Different routers can use the same namespace with different stores without sharing data. Omitting `store` keeps the legacy default-store behavior.
+
+Tag lists are updated atomically with the store's `addToSet()`, so concurrent `set()` calls with the same tag never lose a key. A tag list outlives its entries by at least 60 seconds, and never expires while it tracks an entry with `ttl: 0`. `invalidateTag()` takes the list in one step with `take()`. A tag value that is not a list of keys is removed, and nothing else is deleted.
 
 ## Storage
 
@@ -331,6 +339,15 @@ const token = await invoiceStorage.getSignedUploadUrl({
 	expiresIn: 1800,
 })
 ```
+
+Provider notes:
+
+- `STORAGE_PROVIDER` is case-insensitive. An unknown provider throws. `createStorageManager()` also throws when required credentials are missing, and names each one (e.g. `S3_SECRET_KEY`).
+- Local keys stay inside `LOCAL_STORAGE_DIR`. Leading `/` and `\` are ignored, so `folder: '/avatars'` stays inside too. Keys with `..` segments, drive letters, or NUL bytes, or that resolve outside the directory, throw.
+- With `S3_ENDPOINT` (R2, MinIO, ...), S3 uses path-style URLs (`<endpoint>/<bucket>/<key>`) and signs that full path. Without it, AWS virtual-hosted URLs are used.
+- Cloudinary `isPublic: false` uploads use the `authenticated` type and return a key such as `image/authenticated/v1712345678/private/doc`. Pass that key to `getSignedUrl()`, `delete()`, and `exists()`. Cloudinary signed URLs never expire, so `expiresIn` is ignored (expiry needs Cloudinary token-based authentication).
+- ImageKit `delete()` and `exists()` accept the upload `key` (file path) or `publicId` (file id). `customId` is the exact file name (no random suffix).
+- `delete()` of a missing asset resolves on every provider. Local, Cloudinary, and ImageKit log a warning. S3 cannot tell, since its DELETE succeeds either way. Other failures (auth, network, 5xx) still throw.
 
 ## Plugin Resource Composition
 
@@ -432,7 +449,7 @@ export const Shop = defineModel('shops', {
 What a model gives:
 
 - `Shop.schema`, `Shop.view` (no private fields, plus `_id`), `Shop.create`, and `Shop.update`.
-- `Shop.parseList(query)` and `Shop.toMongo(list)`: the list query `limit`, `offset`, `filters`, and `sort`, checked against the declared filters. Searching is a `text` filter with `contains`, there is no separate search parameter.
+- `Shop.parseList(query)` and `Shop.toMongo(list)`: the list query `limit`, `offset`, `filters`, and `sort`, checked against the declared filters. Searching is a `text` filter with `contains`, there is no separate search parameter. `parseList()` reduces a `limit` above `list.maxPageSize` (default 100) to it, instead of refusing it. A number filter takes numbers or plain decimal text such as `-2.5`. A date filter takes an ISO year (`2024`), month (`2024-01`), date (`2024-01-31`), or date and time, and matches whole days in UTC.
 - `Shop.recordKind(permissions)` for oauth's catalog, `Shop.indexes`, `Shop.projection`, `Shop.parseId()`, and `Shop.collection(db)`.
 
 ### Filters inside objects and lists
@@ -453,12 +470,13 @@ In `Shop.update`, every key of an object field is optional and no default applie
 const changes = Shop.update.parse({ address: { city: 'Lahore' } })
 const current = Shop.needsRecord(changes) ? await shops.findOne(filter) : undefined
 await shops.updateOne(filter, Shop.toUpdate(changes, current))
-// { $set: { 'address.city': 'Lahore' } }, country and zip keep their values
+// { $set: { 'address.city': 'Lahore', updatedAt: new Date() } }, country and zip keep their values
 ```
 
 - The merged object is checked by the field's schema first, so a record never stores half an object.
 - An object the record does not have yet must be sent whole, and is stored with its defaults.
 - Lists, records, and objects that accept unknown keys are replaced whole, never written key by key.
+- With `timestamps()`, any change also sets `updatedAt` to the current time, unless the update sends it. An update that changes nothing stays `{ $set: {} }`.
 
 ### Lists in policy conditions
 

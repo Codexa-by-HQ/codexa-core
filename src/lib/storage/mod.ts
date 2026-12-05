@@ -149,6 +149,55 @@ const log = createLogger('Codexa:Storage');
 
 // Internal factory
 
+const PROVIDERS: readonly StorageProviderType[] = [
+	's3',
+	'cloudinary',
+	'imagekit',
+	'local',
+];
+
+/**
+ * Trim and lower-case a provider name, throwing for an unknown provider.
+ *
+ * @example
+ * normalizeProvider(' S3 ') // 's3'
+ */
+function normalizeProvider(value: unknown): StorageProviderType {
+	const name = typeof value === 'string' ? value.trim().toLowerCase() : '';
+	if ((PROVIDERS as readonly string[]).includes(name)) {
+		return name as StorageProviderType;
+	}
+	throw new Error(
+		`Storage: Unknown storage provider "${String(value)}". ` +
+			`Expected one of: ${PROVIDERS.join(', ')}.`,
+	);
+}
+
+/**
+ * Throw an error naming every required setting that is absent or blank.
+ *
+ * @example
+ * assertRequired('s3', { bucket: 'b' }, [['secretKey', 'S3_SECRET_KEY']])
+ * // throws "...missing: s3.secretKey (S3_SECRET_KEY)."
+ */
+function assertRequired(
+	provider: StorageProviderType,
+	section: Record<string, unknown> | undefined,
+	required: ReadonlyArray<readonly [field: string, envVar: string]>,
+): void {
+	const missing = required.filter(([field]) => {
+		const value = section?.[field];
+		return typeof value !== 'string' || value.trim() === '';
+	});
+	if (missing.length === 0) return;
+	throw new Error(
+		`Storage: ${provider} provider selected but required configuration is missing: ` +
+			missing.map(([field, envVar]) => `${provider}.${field} (${envVar})`)
+				.join(', ') +
+			'.',
+	);
+}
+
 /**
  * Resolve the correct {@link StorageProvider} implementation from a
  * {@link StorageConfig}.
@@ -157,15 +206,18 @@ const log = createLogger('Codexa:Storage');
  * this directly if you need the raw provider instance without the
  * `StorageManager` wrapper.
  *
+ * Provider names are case-insensitive (`'S3'` works).
+ *
  * @param config  Fully populated storage configuration.
  * @returns       The resolved provider instance.
- * @throws        When the selected provider is configured but required config
- *                keys are missing (e.g. Cloudinary without `apiSecret`).
+ * @throws        When the provider is unknown or its required settings are
+ *                missing (named, e.g. `s3.secretKey (S3_SECRET_KEY)`).
  */
 export function resolveStorageAdapter(
 	config: StorageConfig,
 ): StorageProvider {
-	switch (config.provider) {
+	const provider = normalizeProvider(config.provider);
+	switch (provider) {
 		case 'local': {
 			const localCfg = config.local ?? { dir: './uploads' };
 			log.info(`Storage adapter: local (${localCfg.dir})`);
@@ -173,53 +225,45 @@ export function resolveStorageAdapter(
 		}
 
 		case 'cloudinary': {
-			if (!config.cloudinary) {
-				throw new Error(
-					'Storage: cloudinary provider selected but config.cloudinary is missing. ' +
-						'Ensure CLOUDINARY_CLOUD_NAME, CLOUDINARY_API_KEY, and CLOUDINARY_API_SECRET are set.',
-				);
-			}
-			log.info(
-				`Storage adapter: cloudinary (${config.cloudinary.cloudName})`,
-			);
-			return new CloudinaryStorageProvider(config.cloudinary);
+			assertRequired(provider, config.cloudinary, [
+				['cloudName', 'CLOUDINARY_CLOUD_NAME'],
+				['apiKey', 'CLOUDINARY_API_KEY'],
+				['apiSecret', 'CLOUDINARY_API_SECRET'],
+			]);
+			const cfg = config.cloudinary as NonNullable<
+				StorageConfig['cloudinary']
+			>;
+			log.info(`Storage adapter: cloudinary (${cfg.cloudName})`);
+			return new CloudinaryStorageProvider(cfg);
 		}
 
 		case 'imagekit': {
-			if (!config.imagekit) {
-				throw new Error(
-					'Storage: imagekit provider selected but config.imagekit is missing. ' +
-						'Ensure IMAGEKIT_PUBLIC_KEY, IMAGEKIT_PRIVATE_KEY, and IMAGEKIT_URL_ENDPOINT are set.',
-				);
-			}
-			log.info(
-				`Storage adapter: imagekit (${config.imagekit.urlEndpoint})`,
-			);
-			return new ImageKitStorageProvider(config.imagekit);
+			assertRequired(provider, config.imagekit, [
+				['publicKey', 'IMAGEKIT_PUBLIC_KEY'],
+				['privateKey', 'IMAGEKIT_PRIVATE_KEY'],
+				['urlEndpoint', 'IMAGEKIT_URL_ENDPOINT'],
+			]);
+			const cfg = config.imagekit as NonNullable<
+				StorageConfig['imagekit']
+			>;
+			log.info(`Storage adapter: imagekit (${cfg.urlEndpoint})`);
+			return new ImageKitStorageProvider(cfg);
 		}
 
 		case 's3': {
-			if (!config.s3) {
-				throw new Error(
-					'Storage: s3 provider selected but config.s3 is missing. ' +
-						'Ensure S3_BUCKET, S3_REGION, S3_ACCESS_KEY, and S3_SECRET_KEY are set.',
-				);
-			}
+			assertRequired(provider, config.s3, [
+				['bucket', 'S3_BUCKET'],
+				['region', 'S3_REGION'],
+				['accessKey', 'S3_ACCESS_KEY'],
+				['secretKey', 'S3_SECRET_KEY'],
+			]);
+			const cfg = config.s3 as NonNullable<StorageConfig['s3']>;
 			log.info(
-				`Storage adapter: s3 (${config.s3.bucket} / ${config.s3.region}${
-					config.s3.endpoint ? ` @ ${config.s3.endpoint}` : ''
+				`Storage adapter: s3 (${cfg.bucket} / ${cfg.region}${
+					cfg.endpoint ? ` @ ${cfg.endpoint}` : ''
 				})`,
 			);
-			return new S3StorageProvider(config.s3);
-		}
-
-		default: {
-			log.warn(
-				`Storage: unknown provider "${
-					(config as StorageConfig).provider
-				}", falling back to local`,
-			);
-			return new LocalStorageProvider({ dir: './uploads' });
+			return new S3StorageProvider(cfg);
 		}
 	}
 }
@@ -296,9 +340,14 @@ export class StorageManager {
 	 * Delete a stored asset by its storage key.
 	 *
 	 * The meaning of "key" varies by provider:
-	 * - **Cloudinary** - `public_id` (returned as `result.key`)
-	 * - **ImageKit**   - `fileId` (returned as `result.publicId`)
+	 * - **Cloudinary** - `result.key` (`public_id`, or
+	 *   `<resource_type>/authenticated/v<version>/<public_id>` for
+	 *   `isPublic: false` uploads)
+	 * - **ImageKit**   - `result.key` (filePath) or `result.publicId` (fileId)
 	 * - **S3 / local** - relative object / file path (returned as `result.key`)
+	 *
+	 * Deleting a missing asset resolves. Local, Cloudinary and ImageKit log a
+	 * warning (S3 cannot tell). Other failures (auth, network, 5xx) throw.
 	 *
 	 * @param key  The storage key to delete.
 	 */
@@ -437,6 +486,8 @@ export class StorageManager {
  *
  * @param config  Built via {@link buildStorageConfig} from `@codexa/core/config`.
  * @param adapter Optional override - bypasses auto-resolution entirely.
+ * @throws Without `adapter`, when the provider is unknown or its required
+ *         settings are missing (see {@link resolveStorageAdapter}).
  *
  * @example Auto-resolved (most common)
  * ```ts
@@ -457,8 +508,15 @@ export function createStorageManager(
 	config: StorageConfig,
 	adapter?: StorageProvider,
 ): StorageManager {
-	const provider = adapter ?? resolveStorageAdapter(config);
-	return new StorageManager(config, provider);
+	if (adapter) return new StorageManager(config, adapter);
+	const provider = resolveStorageAdapter(config);
+	const normalized = normalizeProvider(config.provider);
+	return new StorageManager(
+		config.provider === normalized
+			? config
+			: { ...config, provider: normalized },
+		provider,
+	);
 }
 
 /** A named collection of independently configured storage managers. */

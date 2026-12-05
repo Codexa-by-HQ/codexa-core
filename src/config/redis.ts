@@ -84,7 +84,9 @@ export interface RedisConnectionConfig {
 export interface RedisConnection {
 	/**
 	 * Connect to Redis. Safe to call multiple times - subsequent calls return
-	 * the existing client.
+	 * the existing client, and concurrent calls share one attempt. A
+	 * reconnecting client is kept and awaited (rejects after
+	 * `connectTimeoutMS` or if it ends). Only an ended client is replaced.
 	 */
 	connect(): Promise<RedisClient>;
 	/** Gracefully disconnect from Redis (and subscriber if enabled). */
@@ -149,7 +151,8 @@ function buildClient(
 }
 
 /**
- * Wait for an ioredis client to reach "ready" state, with timeout.
+ * Wait for an ioredis client to reach "ready" state, with timeout. Rejects
+ * on the first error or when the client ends (e.g. via `disconnect()`).
  */
 function waitForReady(
 	client: RedisClient,
@@ -180,15 +183,109 @@ function waitForReady(
 			cleanup();
 			reject(err);
 		}
+		function onEnd(): void {
+			cleanup();
+			reject(
+				new Error(
+					`Redis ${role} connection closed before it was ready`,
+				),
+			);
+		}
 		function cleanup(): void {
 			clearTimeout(timer);
 			client.removeListener('ready', onReady);
 			client.removeListener('error', onError);
+			client.removeListener('end', onEnd);
 		}
 
 		client.once('ready', onReady);
 		client.once('error', onError);
+		client.once('end', onEnd);
 	});
+}
+
+/**
+ * Wait for a client ioredis is (re)connecting to be ready again, without
+ * closing it. ioredis retries errors itself, so only a timeout or the client
+ * ending rejects.
+ */
+function waitForRecovery(
+	client: RedisClient,
+	role: string,
+	timeoutMs: number,
+): Promise<void> {
+	return new Promise<void>((resolve, reject) => {
+		if (client.status === 'ready') {
+			resolve();
+			return;
+		}
+		if (client.status === 'end') {
+			reject(new Error(`Redis ${role} connection has ended`));
+			return;
+		}
+
+		const timer = setTimeout(() => {
+			cleanup();
+			reject(
+				new Error(
+					`Redis ${role} connection timed out after ${timeoutMs}ms`,
+				),
+			);
+		}, timeoutMs);
+
+		function onReady(): void {
+			cleanup();
+			resolve();
+		}
+		function onEnd(): void {
+			cleanup();
+			reject(
+				new Error(`Redis ${role} connection ended before it was ready`),
+			);
+		}
+		function cleanup(): void {
+			clearTimeout(timer);
+			client.removeListener('ready', onReady);
+			client.removeListener('end', onEnd);
+		}
+
+		client.once('ready', onReady);
+		client.once('end', onEnd);
+	});
+}
+
+/** Release a client with `disconnect()`. Never throws. */
+function releaseClient(client: RedisClient | null, role: string): void {
+	if (!client) return;
+	try {
+		client.disconnect();
+	} catch (error) {
+		log.debug(`Redis ${role}: disconnect failed`, error);
+	}
+}
+
+/**
+ * Close a client in any state: `quit()` when ready, else (or if `quit()`
+ * fails) `disconnect()`. Never throws.
+ */
+async function closeClient(
+	client: RedisClient | null,
+	role: string,
+): Promise<void> {
+	if (!client || client.status === 'end') return;
+	if (client.status === 'ready') {
+		try {
+			await client.quit();
+			return;
+		} catch (error) {
+			log.debug(`Redis ${role}: quit failed, disconnecting`, error);
+		}
+	}
+	try {
+		client.disconnect();
+	} catch (error) {
+		log.debug(`Redis ${role}: disconnect failed`, error);
+	}
 }
 
 /**
@@ -203,6 +300,10 @@ export function createRedisConnection(
 	let subClient: RedisClient | null = null;
 	let connectingPromise: Promise<RedisClient> | null = null;
 	const timeoutMs = config.connectTimeoutMS ?? 10_000;
+	/** Clients a connect() is still building, closed by disconnect(). */
+	const building = new Set<RedisClient>();
+	/** Bumped by disconnect(), so a connect() in flight knows to stop. */
+	let generation = 0;
 
 	function wireEvents(client: RedisClient, role: string): void {
 		client.on('connect', () => log.debug(`Redis ${role}: TCP connected`));
@@ -218,10 +319,33 @@ export function createRedisConnection(
 		);
 	}
 
+	/** Wait for the current client while ioredis recovers it. */
+	async function _recover(client: RedisClient): Promise<RedisClient> {
+		await waitForRecovery(client, 'main', timeoutMs);
+		return client;
+	}
+
 	async function _connect(): Promise<RedisClient> {
+		// Only an ended client gets here: release it and its subscriber
+		releaseClient(mainClient, 'main');
+		releaseClient(subClient, 'subscriber');
+		mainClient = null;
+		subClient = null;
+
+		const started = generation;
+		const stopIfDisconnected = (): void => {
+			if (generation !== started) {
+				throw new Error(
+					'Redis disconnect() was called while connecting',
+				);
+			}
+		};
+
 		// Build main client
 		const client = buildClient(config, 'main');
 		wireEvents(client, 'main');
+		building.add(client);
+		let sub: RedisClient | null = null;
 
 		try {
 			// Start connection and wait for ready
@@ -229,6 +353,9 @@ export function createRedisConnection(
 				// Error handled via event listener
 			});
 			await waitForReady(client, 'main', timeoutMs);
+			stopIfDisconnected();
+			// Published now, so getClient() works while the subscriber connects
+			mainClient = client;
 
 			log.info('Redis connected', {
 				host: client.options?.host,
@@ -238,25 +365,31 @@ export function createRedisConnection(
 				pubSub: config.enablePubSub ?? false,
 			});
 
-			mainClient = client;
-
 			// Create subscriber client if pub/sub enabled
 			if (config.enablePubSub) {
-				const sub = buildClient(config, 'subscriber');
+				sub = buildClient(config, 'subscriber');
 				wireEvents(sub, 'subscriber');
+				building.add(sub);
 				sub.connect().catch(() => {});
 				await waitForReady(sub, 'subscriber', timeoutMs);
+				stopIfDisconnected();
 				subClient = sub;
 				log.info('Redis subscriber client ready (pub/sub enabled)');
 			}
 
-			return mainClient;
+			return client;
 		} catch (error) {
 			log.error('Failed to connect to Redis', error);
-			await client.quit().catch(() => {});
-			mainClient = null;
-			subClient = null;
+			if (mainClient === client) mainClient = null;
+			if (sub && subClient === sub) subClient = null;
+			await Promise.all([
+				closeClient(client, 'main'),
+				closeClient(sub, 'subscriber'),
+			]);
 			throw error;
+		} finally {
+			building.delete(client);
+			if (sub) building.delete(sub);
 		}
 	}
 
@@ -272,13 +405,31 @@ export function createRedisConnection(
 				);
 				return connectingPromise;
 			}
-			connectingPromise = _connect().finally(() => {
-				connectingPromise = null;
+			// Keep a (re)connecting client: stores and buses may hold it, and
+			// ioredis recovers it by itself
+			const attempt = mainClient && mainClient.status !== 'end'
+				? _recover(mainClient)
+				: _connect();
+			const pending: Promise<RedisClient> = attempt.finally(() => {
+				// disconnect() may have dropped this attempt: clear only our own
+				if (connectingPromise === pending) connectingPromise = null;
 			});
-			return connectingPromise;
+			connectingPromise = pending;
+			return pending;
 		},
 
 		async disconnect(): Promise<void> {
+			// Stop a connect() in flight and close the clients it was building.
+			// A later connect() starts fresh instead of joining it.
+			generation++;
+			connectingPromise = null;
+			const unpublished = [...building].filter((client) =>
+				client !== mainClient && client !== subClient
+			);
+			building.clear();
+			await Promise.all(
+				unpublished.map((client) => closeClient(client, 'connecting')),
+			);
 			if (subClient) {
 				const closingSub = subClient;
 				subClient = null;

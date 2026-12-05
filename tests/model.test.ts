@@ -437,7 +437,8 @@ Deno.test('list: bad requests are refused with reasons', () => {
 		'missing its value',
 	);
 	refused({ filters: 'not json' }, 'Filters must be a list');
-	refused({ limit: '1000' }, 'limit');
+	// A page size above the maximum is reduced to it, not refused.
+	assertEquals(AccountInvite.parseList({ limit: '1000' }).limit, 100);
 	refused({ sort: 'email:desc' }, 'cannot be sorted by email');
 	refused({ sort: 'email:sideways' }, 'Sort must look like');
 	const many = Array.from({ length: 21 }, () => ({
@@ -628,11 +629,12 @@ Deno.test('list: lookup filters read matching ids first', async () => {
 	assertEquals(seen, [{
 		name: 'users',
 		query: {
-			app,
-			$or: [
-				{ username: { $regex: 'ali', $options: 'i' } },
-				{ email: { $regex: 'ali', $options: 'i' } },
-			],
+			$and: [{ app }, {
+				$or: [
+					{ username: { $regex: 'ali', $options: 'i' } },
+					{ email: { $regex: 'ali', $options: 'i' } },
+				],
+			}],
 		},
 		options: { projection: { _id: 1 }, limit: 1001 },
 	}]);

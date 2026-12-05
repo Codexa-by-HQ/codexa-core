@@ -1,6 +1,6 @@
 {
 	"name": "@codexa/core",
-	"version": "2.2.0",
+	"version": "2.3.0",
 	"license": "MIT",
 	"description": "Enterprise-grade modular toolkit for Deno - plugin-first HTTP, event bus, store, cache, type-safe env, MongoDB, Redis, storage, and more.",
 	"author": "Hamza Qureshi",
@@ -83,7 +83,7 @@
 		"format": "deno fmt --watch",
 		"format:check": "deno fmt --check",
 		"check": "deno check --no-lock mod.ts src/providers/mod.ts src/providers/*.ts src/config/mod.ts src/lib/store/mod.ts src/lib/cache/mod.ts src/lib/storage/mod.ts src/lib/model/mod.ts src/utils/*.ts",
-		"test": "deno test --unstable-kv --allow-env --allow-read --allow-net --allow-sys tests/smoke.test.ts tests/jetrouter.test.ts tests/model.test.ts tests/model.nested.test.ts tests/model.mongo.test.ts",
+		"test": "deno test --unstable-kv --allow-env --allow-read --allow-write --allow-net --allow-sys tests/smoke.test.ts tests/jetrouter.test.ts tests/model.test.ts tests/model.nested.test.ts tests/model.mongo.test.ts tests/model-fixes.test.ts tests/cache-fixes.test.ts tests/store-fixes.test.ts tests/redis-fixes.test.ts tests/storage-fixes.test.ts tests/env-fixes.test.ts tests/utils-fixes.test.ts",
 		"build": "deno run --allow-read --allow-write=dist --allow-env scripts/build.ts",
 		"js:release:prepare": {
 			"command": "deno run --allow-read --allow-write=../public scripts/export.ts",

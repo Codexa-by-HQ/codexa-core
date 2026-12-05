@@ -17,7 +17,7 @@
  */
 
 /** Current package version published by this source tree. */
-export const CODEXA_CORE_VERSION = '2.2.0';
+export const CODEXA_CORE_VERSION = '2.3.0';
 
 /** Public subpath module names exported by `@codexa/core`. */
 export type CodexaCoreModule =

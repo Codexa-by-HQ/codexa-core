@@ -97,31 +97,89 @@ import {
 
 const log = createLogger('Codexa:Storage:S3');
 
-// Presigning core
-interface PresignOptions {
-	accessKey: string;
-	secretKey: string;
-	region: string;
-	bucket: string;
-	/** Custom host for S3-compatible services.  Defaults to `{bucket}.s3.{region}.amazonaws.com`. */
-	endpoint?: string;
-	/** The S3 object key (path inside the bucket). */
-	key: string;
-	/** HTTP verb for the presigned request. */
-	method: 'PUT' | 'GET';
-	/** How long (in seconds) the presigned URL remains valid. */
-	expiresIn: number;
-	/** MIME type - carried through for caller context, not locked into the signature for presigned URLs. */
-	contentType?: string;
+// Request targeting
+/**
+ * Where an S3 request goes. `canonicalUri` is exactly the request path, so
+ * the signature covers the path actually requested.
+ *
+ * @example
+ * { "origin": "http://localhost:9000", "host": "localhost:9000",
+ *   "canonicalUri": "/my-bucket/a%20b.txt" }
+ */
+interface S3Target {
+	/** `scheme://host[:port]` of the request. */
+	origin: string;
+	/** `Host` header value (includes a non-default port). */
+	host: string;
+	/** Percent-encoded request path, also used as the SigV4 canonical URI. */
+	canonicalUri: string;
 }
 
 /**
- * Generate a presigned S3 URL using AWS Signature Version 4
+ * Resolve the request target for an object key: AWS virtual-hosted style
+ * without an endpoint, path style with one (keeping its path prefix).
+ *
+ * @example
+ * resolveS3Target('b', 'auto', 'https://gw.example.com/s3', 'a.txt')
+ * // { origin: 'https://gw.example.com', host: 'gw.example.com',
+ * //   canonicalUri: '/s3/b/a.txt' }
+ */
+function resolveS3Target(
+	bucket: string,
+	region: string,
+	endpoint: string | undefined,
+	key: string,
+): S3Target {
+	const encodedKey = awsUriEncode(key, false);
+	if (!endpoint) {
+		const host = `${bucket}.s3.${region}.amazonaws.com`;
+		return {
+			origin: `https://${host}`,
+			host,
+			canonicalUri: `/${encodedKey}`,
+		};
+	}
+	const url = new URL(endpoint);
+	const prefix = url.pathname
+		.split('/')
+		.filter(Boolean)
+		.map((segment) => awsUriEncode(decodeURIComponent(segment)))
+		.join('/');
+	return {
+		origin: url.origin,
+		host: url.host,
+		canonicalUri: `${prefix ? `/${prefix}` : ''}/${
+			awsUriEncode(bucket)
+		}/${encodedKey}`,
+	};
+}
+
+// Presigning core
+/** Options for {@link presignRequest}. */
+export interface PresignRequestOptions {
+	accessKey: string;
+	secretKey: string;
+	region: string;
+	/** HTTP verb the presigned URL will be used with. */
+	method: 'PUT' | 'GET' | 'HEAD' | 'DELETE';
+	/** `scheme://host[:port]` of the request URL. */
+	origin: string;
+	/** `Host` header value. */
+	host: string;
+	/** Percent-encoded request path (signed verbatim). */
+	canonicalUri: string;
+	/** How long (in seconds) the presigned URL remains valid. */
+	expiresIn: number;
+	/** Signing time.  Defaults to now. */
+	now?: Date;
+}
+
+/**
+ * Generate a presigned URL using AWS Signature Version 4
  * (query-string / "unsigned payload" variant).
  *
  * The resulting URL is self-contained - no `Authorization` header is required
- * when making the request.  Works for PUT (upload) and GET (download) and is
- * compatible with any S3-compatible service.
+ * when making the request.
  *
  * ### Signing flow
  * 1. Build canonical request - method, URI-encoded path, sorted query string,
@@ -132,108 +190,190 @@ interface PresignOptions {
  * 4. Compute final signature: `bytesToHex(hmacRaw(signingKey, stringToSign))`.
  * 5. Append `X-Amz-Signature` to the query string.
  *
- * @param opts  Presign configuration.
- * @returns     A fully signed URL string.
+ * @internal Exported for tests.
  */
-async function presignS3Url(opts: PresignOptions): Promise<string> {
-	const {
-		accessKey,
-		secretKey,
-		region,
-		bucket,
-		endpoint,
-		key,
-		method,
-		expiresIn,
-	} = opts;
-
-	const now = new Date();
+export async function presignRequest(
+	opts: PresignRequestOptions,
+): Promise<string> {
+	const now = opts.now ?? new Date();
 	const amzDate = formatAmzDate(now);
 	const dateStamp = formatDateStamp(now);
 	const service = 's3';
-	const credentialScope = `${dateStamp}/${region}/${service}/aws4_request`;
-	const credential = `${accessKey}/${credentialScope}`;
+	const credentialScope =
+		`${dateStamp}/${opts.region}/${service}/aws4_request`;
 
-	// Virtual-hosted-style host, or custom endpoint host for compatible services
-	const host = endpoint
-		? new URL(endpoint).host
-		: `${bucket}.s3.${region}.amazonaws.com`;
-
-	// Path - slashes within the key must NOT be encoded
-	const encodedPath = `/${awsUriEncode(key, false)}`;
-
-	// Canonical query parameters - must be sorted alphabetically by key
+	// Canonical query parameters - must be sorted by key (byte order)
 	const rawQueryParams: Record<string, string> = {
 		'X-Amz-Algorithm': 'AWS4-HMAC-SHA256',
-		'X-Amz-Credential': credential,
+		'X-Amz-Credential': `${opts.accessKey}/${credentialScope}`,
 		'X-Amz-Date': amzDate,
-		'X-Amz-Expires': String(expiresIn),
+		'X-Amz-Expires': String(opts.expiresIn),
 		'X-Amz-SignedHeaders': 'host',
 	};
-
 	const sortedQuery = Object.entries(rawQueryParams)
-		.sort(([a], [b]) => a.localeCompare(b))
+		.sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0))
 		.map(([k, v]) => `${awsUriEncode(k)}=${awsUriEncode(v)}`)
 		.join('&');
 
-	// Canonical request
 	// AWS requires "UNSIGNED-PAYLOAD" for presigned URLs - the body is not signed
 	const canonicalRequest = [
-		method,
-		encodedPath,
+		opts.method,
+		opts.canonicalUri,
 		sortedQuery,
-		`host:${host}\n`, // canonical headers block (must end with \n)
+		`host:${opts.host}\n`, // canonical headers block (must end with \n)
 		'host', // signed headers list
 		'UNSIGNED-PAYLOAD',
 	].join('\n');
 
-	// String to sign
-	const hashedCanonical = await sha256(canonicalRequest);
 	const stringToSign = [
 		'AWS4-HMAC-SHA256',
 		amzDate,
 		credentialScope,
-		hashedCanonical,
+		await sha256(canonicalRequest),
 	].join('\n');
 
-	// Derive the signing key and produce the hex signature
-	// `hmacRaw` returns Uint8Array; `bytesToHex` (from hash.ts) converts to hex
 	const signingKey = await deriveSigningKey(
-		secretKey,
+		opts.secretKey,
 		dateStamp,
-		region,
+		opts.region,
 		service,
 	);
 	const signature = bytesToHex(await hmacRaw(signingKey, stringToSign));
 
-	// Assemble the final presigned URL
-	const scheme = endpoint ? new URL(endpoint).protocol : 'https:';
-	const baseUrl = endpoint
-		? `${endpoint.replace(/\/$/, '')}/${bucket}${encodedPath}`
-		: `${scheme}//${host}${encodedPath}`;
+	return `${opts.origin}${opts.canonicalUri}?${sortedQuery}&X-Amz-Signature=${signature}`;
+}
 
-	return `${baseUrl}?${sortedQuery}&X-Amz-Signature=${signature}`;
+/** Options for {@link signHeaderRequest}. */
+export interface SignHeaderRequestOptions {
+	accessKey: string;
+	secretKey: string;
+	region: string;
+	method: string;
+	/** `Host` header value. */
+	host: string;
+	/** Percent-encoded request path (signed verbatim). */
+	canonicalUri: string;
+	/** Canonical query string (already encoded and sorted).  Default: `''`. */
+	canonicalQuery?: string;
+	/** Extra headers to sign. `host` and the `x-amz-*` headers are added. */
+	headers?: Record<string, string>;
+	/** Hex SHA-256 of the request body. */
+	payloadHash: string;
+	/** Signing time.  Defaults to now. */
+	now?: Date;
 }
 
 /**
- * S3 (and S3-compatible) {@link StorageProvider} - **not yet implemented**.
+ * Sign a request with an AWS Signature V4 `Authorization` header.
  *
- * This stub throws clear errors on every call so that mis-configurations
- * surface immediately rather than failing silently.
+ * @returns The headers to send (`authorization`, `x-amz-date`,
+ *          `x-amz-content-sha256`, plus the extra headers passed in).
+ * @internal Exported for tests.
+ */
+export async function signHeaderRequest(
+	opts: SignHeaderRequestOptions,
+): Promise<Record<string, string> & { authorization: string }> {
+	const now = opts.now ?? new Date();
+	const amzDate = formatAmzDate(now);
+	const dateStamp = formatDateStamp(now);
+	const service = 's3';
+	const credentialScope =
+		`${dateStamp}/${opts.region}/${service}/aws4_request`;
+
+	const headers: Record<string, string> = {};
+	for (const [k, v] of Object.entries(opts.headers ?? {})) {
+		headers[k.toLowerCase()] = v.trim();
+	}
+	headers['host'] = opts.host;
+	headers['x-amz-content-sha256'] = opts.payloadHash;
+	headers['x-amz-date'] = amzDate;
+
+	const names = Object.keys(headers).sort();
+	const canonicalHeaders = names.map((n) => `${n}:${headers[n]}\n`).join(
+		'',
+	);
+	const signedHeaders = names.join(';');
+
+	const canonicalRequest = [
+		opts.method,
+		opts.canonicalUri,
+		opts.canonicalQuery ?? '',
+		canonicalHeaders,
+		signedHeaders,
+		opts.payloadHash,
+	].join('\n');
+
+	const stringToSign = [
+		'AWS4-HMAC-SHA256',
+		amzDate,
+		credentialScope,
+		await sha256(canonicalRequest),
+	].join('\n');
+
+	const signingKey = await deriveSigningKey(
+		opts.secretKey,
+		dateStamp,
+		opts.region,
+		service,
+	);
+	const signature = bytesToHex(await hmacRaw(signingKey, stringToSign));
+
+	const { host: _host, ...rest } = headers;
+	return {
+		...rest,
+		authorization: [
+			`AWS4-HMAC-SHA256 Credential=${opts.accessKey}/${credentialScope}`,
+			`SignedHeaders=${signedHeaders}`,
+			`Signature=${signature}`,
+		].join(', '),
+	};
+}
+
+interface PresignOptions {
+	accessKey: string;
+	secretKey: string;
+	region: string;
+	bucket: string;
+	/** Base URL for S3-compatible services.  Defaults to AWS virtual-hosted style. */
+	endpoint?: string;
+	/** The S3 object key (path inside the bucket). */
+	key: string;
+	/** HTTP verb for the presigned request. */
+	method: 'PUT' | 'GET' | 'HEAD';
+	/** How long (in seconds) the presigned URL remains valid. */
+	expiresIn: number;
+	/** MIME type - carried through for caller context, not locked into the signature for presigned URLs. */
+	contentType?: string;
+}
+
+/** Generate a presigned S3 URL for an object at its resolved target. */
+function presignS3Url(opts: PresignOptions): Promise<string> {
+	const target = resolveS3Target(
+		opts.bucket,
+		opts.region,
+		opts.endpoint,
+		opts.key,
+	);
+	return presignRequest({
+		accessKey: opts.accessKey,
+		secretKey: opts.secretKey,
+		region: opts.region,
+		method: opts.method,
+		origin: target.origin,
+		host: target.host,
+		canonicalUri: target.canonicalUri,
+		expiresIn: opts.expiresIn,
+	});
+}
+
+/**
+ * S3 (and S3-compatible) {@link StorageProvider}, signed with AWS
+ * Signature V4 (no SDK dependency).
  *
- * **To use S3:** implement `StorageProvider` in your own code, instantiate it
- * with `StorageConfig.s3`, and pass it as the second argument to
- * `createStorageManager()`:
- *
- * ```ts
- * import { createStorageManager } from '@codexa/core/storage';
- * import { buildStorageConfig } from '@codexa/core/config';
- *
- * const cfg = buildStorageConfig(Deno.env.toObject()); // provider: 's3'
- * const storage = createStorageManager(cfg, new MyS3Adapter(cfg.s3!));
- * ```
- *
- * @todo Implement using the AWS Signature V4 signing algorithm.
+ * Without `endpoint`, URLs are AWS virtual-hosted style
+ * (`https://<bucket>.s3.<region>.amazonaws.com/<key>`).  With `endpoint`,
+ * they are path style (`<endpoint>/<bucket>/<key>`), and the signature
+ * covers that full path.
  */
 export class S3StorageProvider implements StorageProvider {
 	private readonly bucket: string;
@@ -399,69 +539,32 @@ export class S3StorageProvider implements StorageProvider {
 	 * @param key  The object key returned in {@link UploadResult.key}.
 	 */
 	async delete(key: string): Promise<void> {
-		const now = new Date();
-		const amzDate = formatAmzDate(now);
-		const dateStamp = formatDateStamp(now);
-		const service = 's3';
-		const credentialScope =
-			`${dateStamp}/${this.region}/${service}/aws4_request`;
-
-		const host = this.endpoint
-			? new URL(this.endpoint).host
-			: `${this.bucket}.s3.${this.region}.amazonaws.com`;
-		const encodedPath = `/${awsUriEncode(key, false)}`;
+		const target = resolveS3Target(
+			this.bucket,
+			this.region,
+			this.endpoint,
+			key,
+		);
 
 		// SHA-256 of an empty body
 		const payloadHash = await sha256('');
-
-		const canonicalHeaders =
-			`host:${host}\nx-amz-content-sha256:${payloadHash}\nx-amz-date:${amzDate}\n`;
-		const signedHeaders = 'host;x-amz-content-sha256;x-amz-date';
-
-		const canonicalRequest = [
-			'DELETE',
-			encodedPath,
-			'', // no query string
-			canonicalHeaders,
-			signedHeaders,
+		const signed = await signHeaderRequest({
+			accessKey: this.accessKey,
+			secretKey: this.secretKey,
+			region: this.region,
+			method: 'DELETE',
+			host: target.host,
+			canonicalUri: target.canonicalUri,
 			payloadHash,
-		].join('\n');
+		});
 
-		const hashedCanonical = await sha256(canonicalRequest);
-		const stringToSign = [
-			'AWS4-HMAC-SHA256',
-			amzDate,
-			credentialScope,
-			hashedCanonical,
-		].join('\n');
-
-		const signingKey = await deriveSigningKey(
-			this.secretKey,
-			dateStamp,
-			this.region,
-			service,
-		);
-		// hmacRaw → Uint8Array; bytesToHex → lowercase hex (both from hash.ts)
-		const signature = bytesToHex(await hmacRaw(signingKey, stringToSign));
-
-		const scheme = this.endpoint
-			? new URL(this.endpoint).protocol
-			: 'https:';
-		const url = this.endpoint
-			? `${this.endpoint.replace(/\/$/, '')}/${this.bucket}${encodedPath}`
-			: `${scheme}//${host}${encodedPath}`;
-
-		const res = await fetch(url, {
+		const res = await fetch(`${target.origin}${target.canonicalUri}`, {
 			method: 'DELETE',
 			headers: {
-				Host: host,
-				'x-amz-date': amzDate,
-				'x-amz-content-sha256': payloadHash,
-				Authorization: [
-					`AWS4-HMAC-SHA256 Credential=${this.accessKey}/${credentialScope}`,
-					`SignedHeaders=${signedHeaders}`,
-					`Signature=${signature}`,
-				].join(', '),
+				Host: target.host,
+				'x-amz-date': signed['x-amz-date'],
+				'x-amz-content-sha256': signed['x-amz-content-sha256'],
+				Authorization: signed.authorization,
 			},
 		});
 
@@ -473,7 +576,7 @@ export class S3StorageProvider implements StorageProvider {
 
 	/**
 	 * Check whether an S3 object exists by issuing a HEAD request against a
-	 * short-lived presigned GET URL.
+	 * short-lived presigned HEAD URL.
 	 *
 	 * Returns `true` for HTTP 200, `false` for HTTP 404 or any other status.
 	 *
@@ -483,7 +586,7 @@ export class S3StorageProvider implements StorageProvider {
 		const url = await presignS3Url({
 			...this.presignBase,
 			key,
-			method: 'GET',
+			method: 'HEAD',
 			expiresIn: 60,
 		});
 		const res = await fetch(url, { method: 'HEAD' });

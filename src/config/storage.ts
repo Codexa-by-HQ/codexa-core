@@ -64,10 +64,15 @@
  * > **Note** - casting bypasses compile-time safety. Prefer the explicit
  * > approach above; use casting only when you control the env at runtime.
  *
+ * `STORAGE_PROVIDER` is case-insensitive (`'S3'` selects `s3`). Missing
+ * credentials throw later, in `createStorageManager()` or
+ * `resolveStorageAdapter()`, with every missing variable named.
+ *
  * @param env - Provider env object. `STORAGE_PROVIDER` selects the active
  *              backend and determines which other keys are required.
  * @returns A {@link StorageConfig} with the chosen provider's sub-object
  *          guaranteed to be populated.
+ * @throws {Error} When `STORAGE_PROVIDER` is missing or unknown.
  */
 
 import { createLogger } from '../utils/logger.ts';
@@ -129,6 +134,10 @@ export function buildStorageConfig(
 export function buildStorageConfig(env: StorageEnv): StorageConfig;
 
 export function buildStorageConfig(env: StorageEnv): StorageConfig {
+	const provider = normalizeProviderName(env.STORAGE_PROVIDER);
+	if (provider !== env.STORAGE_PROVIDER) {
+		env = { ...env, STORAGE_PROVIDER: provider } as StorageEnv;
+	}
 	switch (env.STORAGE_PROVIDER) {
 		case 's3': {
 			const config: StorageConfig & Required<Pick<StorageConfig, 's3'>> =
@@ -206,5 +215,25 @@ export function buildStorageConfig(env: StorageEnv): StorageConfig {
 			});
 			return config;
 		}
+
+		default:
+			throw new Error(
+				`Storage: Unknown storage provider "${
+					String(
+						(env as { STORAGE_PROVIDER?: unknown })
+							.STORAGE_PROVIDER,
+					)
+				}". Expected one of: s3, cloudinary, imagekit, local.`,
+			);
 	}
+}
+
+/**
+ * Trim and lower-case a provider name (`''` when it is not a string).
+ *
+ * @example
+ * normalizeProviderName(' S3 ') // 's3'
+ */
+function normalizeProviderName(value: unknown): string {
+	return typeof value === 'string' ? value.trim().toLowerCase() : '';
 }

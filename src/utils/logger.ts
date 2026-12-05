@@ -143,7 +143,7 @@ function createLogMethod(
 		const entry = createLogEntry(level, module, message, data);
 
 		if (production) {
-			writeToConsole(level, JSON.stringify(entry));
+			writeToConsole(level, stringifyEntry(entry));
 		} else {
 			writeToConsole(level, formatDevelopmentEntry(entry));
 		}
@@ -169,6 +169,58 @@ function createLogEntry(
 		message,
 		...(normalizedData === undefined ? {} : { data: normalizedData }),
 	});
+}
+
+/**
+ * Serialize a log entry as JSON. Never throws: if serialization fails (e.g.
+ * a throwing `toJSON`), only timestamp, level, module and message are kept.
+ *
+ * @example
+ * stringifyEntry({ ...entry, data: { big: 1n } }) // '{...,"data":{"big":"1"}}'
+ */
+function stringifyEntry(entry: Readonly<LogEntry>): string {
+	try {
+		return JSON.stringify(entry, createSafeReplacer());
+	} catch {
+		return JSON.stringify({
+			timestamp: entry.timestamp,
+			level: entry.level,
+			module: entry.module,
+			message: String(entry.message),
+		});
+	}
+}
+
+/**
+ * A `JSON.stringify` replacer for cycles, BigInts and nested Errors (as
+ * `{ name, message, stack, cause }`). Only true cycles become
+ * `"[Circular]"`; a repeated, non-circular reference is kept.
+ *
+ * @example
+ * const a = { n: 1n }; a.self = a;
+ * JSON.stringify(a, createSafeReplacer()) // '{"n":"1","self":"[Circular]"}'
+ */
+function createSafeReplacer(): (
+	this: unknown,
+	key: string,
+	value: unknown,
+) => unknown {
+	const ancestors: unknown[] = [];
+	return function (this: unknown, _key: string, value: unknown): unknown {
+		if (typeof value === 'bigint') return value.toString();
+		if (value instanceof Error) value = serializeValue(value);
+		if (typeof value !== 'object' || value === null) return value;
+
+		// `this` is the object holding `value`: drop ancestors we have left
+		while (
+			ancestors.length > 0 && ancestors[ancestors.length - 1] !== this
+		) {
+			ancestors.pop();
+		}
+		if (ancestors.includes(value)) return '[Circular]';
+		ancestors.push(value);
+		return value;
+	};
 }
 
 function shouldLog(level: LogLevelT, minLevel: LogLevelT): boolean {
@@ -350,7 +402,7 @@ function formatData(data: unknown): string {
 	}
 
 	try {
-		return JSON.stringify(data, null, 2);
+		return JSON.stringify(data, createSafeReplacer(), 2);
 	} catch {
 		return String(data);
 	}
